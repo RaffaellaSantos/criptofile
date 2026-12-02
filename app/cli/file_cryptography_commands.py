@@ -1,6 +1,7 @@
-import argparse
 import logging
+from argparse import Namespace
 
+import questionary
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -15,13 +16,17 @@ from app.exceptions.file_cryptography_exceptions import (
 from app.exceptions.iam_exceptions import IAMError
 from app.model.file_model import Permission
 from app.service.file_cryptography_service import FileCryptoService
+from app.utils.prompt_helper import (
+    questionary_optional_validator,
+    questionary_validator,
+)
 from app.utils.validator import validate_path, validate_str
 
 logger = logging.getLogger(__name__)
 console = Console()
 
 
-def handle_generate_keys(args: argparse.Namespace) -> None:
+def handle_generate_keys(args: Namespace) -> None:
     """Gera o par de chaves, salva a privada na pasta do usuário e a pública no banco."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -48,7 +53,7 @@ def handle_generate_keys(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_encrypt(args: argparse.Namespace) -> None:
+def handle_encrypt(args: Namespace) -> None:
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
 
@@ -63,7 +68,7 @@ def handle_encrypt(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_decrypt(args: argparse.Namespace) -> None:
+def handle_decrypt(args: Namespace) -> None:
     """Processa a desencriptação do arquivo via CLI."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -87,7 +92,7 @@ def handle_decrypt(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_verify(args: argparse.Namespace) -> None:
+def handle_verify(args: Namespace) -> None:
     """Confere a integridade de um arquivo .enc sem descriptografá-lo."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -115,7 +120,7 @@ def handle_verify(args: argparse.Namespace) -> None:
         )
 
 
-def handle_update(args: argparse.Namespace) -> None:
+def handle_update(args: Namespace) -> None:
     """Substitui o conteúdo de um arquivo .enc existente (exige MODIFY)."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -132,7 +137,7 @@ def handle_update(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_share(args: argparse.Namespace) -> None:
+def handle_share(args: Namespace) -> None:
     """Concede a outro usuário acesso ao arquivo .enc do usuário da sessão."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -151,7 +156,7 @@ def handle_share(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_revoke(args: argparse.Namespace) -> None:
+def handle_revoke(args: Namespace) -> None:
     """Revoga o acesso de outro usuário ao arquivo .enc do usuário da sessão."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -168,7 +173,7 @@ def handle_revoke(args: argparse.Namespace) -> None:
             raise SystemExit(1) from e
 
 
-def handle_list(args: argparse.Namespace) -> None:
+def handle_list(args: Namespace) -> None:
     """Lista os arquivos acessíveis pelo usuário da sessão (03.2)."""
     iam = _service()
     crypto_service = FileCryptoService(SessionLocal, iam.sessions, iam.audit)
@@ -208,7 +213,205 @@ def handle_list(args: argparse.Namespace) -> None:
     console.print(f"[green]{len(files)} arquivo(s) listado(s).[/green]")
 
 
-def register_file_crypography_commands(subparsers) -> None:
+def prompt_file_cryptography_commands() -> None:
+    """Exibe o menu interativvo de Criptografia e Arquivos"""
+
+    str_val = questionary_validator(validate_str)
+    path_val = questionary_validator(validate_path)
+    option_val = questionary_optional_validator(validate_str)
+
+    action = questionary.select(
+        "Criptografia e Arquivos - Escolha uma ação:",
+        choices=[
+            questionary.Choice("genkeys | Gera par de chaves RSA", value="genkeys"),
+            questionary.Choice("encrypt | Encripta um arquivo", value="encrypt"),
+            questionary.Choice("decrypt | Desencripta um arquivo", value="decrypt"),
+            questionary.Choice(
+                "share | Compartilha um arquivo com outro usuário", value="share"
+            ),
+            questionary.Choice(
+                "update | Substitui o conteúdo de um arquivo .enc existente",
+                value="update",
+            ),
+            questionary.Choice(
+                "revoke | Revoga o acesso de um usuário a um arquivo .enc",
+                value="revoke",
+            ),
+            questionary.Choice(
+                "file-list | Lista todos os arquivos do usuário", value="file-list"
+            ),
+            questionary.Choice(
+                "verify | Verifica a integridade do arquivo .enc", value="vverify"
+            ),
+            questionary.Separator(),
+            questionary.Choice("<-- Voltar", value=None),
+        ],
+    ).ask()
+
+    if action is None:
+        return
+
+    match action:
+        case "genkeys":
+            answers = questionary.form(
+                username=questionary.text("Username:", validate=str_val),
+                force=questionary.confirm(
+                    "Substituir par existente? (arquivos recebidos via RSA ficam ilegíveis)",
+                    default=False,
+                ),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_generate_keys(
+                Namespace(
+                    username=validate_str(answers['username']), force=answers["force"]
+                )
+            )
+
+        case "encrypt":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo a ser criptografado", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+                target=questionary.text(
+                    "Usuário que poderá descriptografar (Opcional): ",
+                    validate=option_val,
+                ),
+            ).ask()
+
+            if not answers or answers.get("path") is None:
+                return
+
+            raw_target = answers.get("target") or ""
+            target = validate_str(raw_target) if raw_target.strip() else None
+
+            handle_encrypt(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    username=validate_str(answers["username"]),
+                    target=target,
+                )
+            )
+
+        case "decrypt":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo a ser descriptografado", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_decrypt(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    username=validate_str(answers["username"]),
+                )
+            )
+
+        case "share":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+                target=questionary.text(
+                    "Username do usuário que receberá o acesso:", validate=str_val
+                ),
+                permission=questionary.select(
+                    "Nível de permissão:", choices=["read", "modify"], default="read"
+                ),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_share(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    username=validate_str(answers["username"]),
+                    target=validate_str(answers["target"]),
+                    permission=answers["permission"],
+                )
+            )
+
+        case "update":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo encriptado (.enc)", validate=path_val
+                ),
+                content=questionary.path(
+                    "Caminho do arquivo com o novo conteúdo", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_update(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    content=validate_path(answers["content"]),
+                    username=validate_str(answers["username"]),
+                )
+            )
+
+        case "revoke":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+                target=questionary.text(
+                    "Username do usuário que perderá o acesso:", validate=str_val
+                ),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_revoke(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    username=validate_str(answers["username"]),
+                    target=validate_str(answers["target"]),
+                )
+            )
+
+        case "file-list":
+            username = questionary.text("Username:", validate=str_val).ask()
+
+            if not username:
+                return
+
+            handle_list(Namespace(username=validate_str(username)))
+
+        case "varify":
+            answers = questionary.form(
+                path=questionary.path(
+                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                ),
+                username=questionary.text("Username:", validate=str_val),
+            ).ask()
+
+            if not answers:
+                return
+
+            handle_verify(
+                Namespace(
+                    path=validate_path(answers["path"]),
+                    username=validate_str(answers["username"]),
+                )
+            )
+
+
+def register_file_cryptography_commands(subparsers) -> None:
     parser_keys = subparsers.add_parser(
         "genkeys", help="Gera par de chaves RSA", formatter_class=RichHelpFormatter
     )
@@ -221,7 +424,7 @@ def register_file_crypography_commands(subparsers) -> None:
     parser_keys.set_defaults(func=handle_generate_keys)
 
     parser_enc = subparsers.add_parser(
-        "encrypt", help="Encripta um ficheiro", formatter_class=RichHelpFormatter
+        "encrypt", help="Encripta um arquivo", formatter_class=RichHelpFormatter
     )
     parser_enc.add_argument(
         "-p",
@@ -269,7 +472,7 @@ def register_file_crypography_commands(subparsers) -> None:
 
     parser_share = subparsers.add_parser(
         "share",
-        help="Concede a outro usuário acesso a um ficheiro .enc",
+        help="Concede a outro usuário acesso a um arquivo .enc",
         formatter_class=RichHelpFormatter,
     )
     parser_share.add_argument(
@@ -319,7 +522,7 @@ def register_file_crypography_commands(subparsers) -> None:
 
     parser_revoke = subparsers.add_parser(
         "revoke",
-        help="Revoga o acesso de um usuário a um ficheiro .enc",
+        help="Revoga o acesso de um usuário a um arquivo .enc",
         formatter_class=RichHelpFormatter,
     )
     parser_revoke.add_argument(
@@ -349,7 +552,7 @@ def register_file_crypography_commands(subparsers) -> None:
 
     parser_verify = subparsers.add_parser(
         "verify",
-        help="Verifica a integridade de um ficheiro .enc sem alterá-lo",
+        help="Verifica a integridade de um arquivo .enc sem alterá-lo",
         formatter_class=RichHelpFormatter,
     )
     parser_verify.add_argument(

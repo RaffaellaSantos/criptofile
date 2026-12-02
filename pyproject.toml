@@ -19,6 +19,7 @@ dependencies = [
     "rich-argparse>=1.8.0",
     "sqlalchemy>=2.1.4",
     "ruff>=0.17.1",
+    "questionary>=2.1.1",
 ]
 
 [dependency-groups]

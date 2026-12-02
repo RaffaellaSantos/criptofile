@@ -1,8 +1,9 @@
-import argparse
 import getpass
 import logging
+from argparse import ArgumentTypeError, Namespace
 from contextlib import contextmanager
 
+import questionary
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -13,6 +14,7 @@ from app.exceptions.iam_exceptions import IAMError
 from app.model.audit_log_model import AuditAction
 from app.model.user_model import Role
 from app.service import IAMService
+from app.utils.prompt_helper import questionary_validator
 from app.utils.validator import validate_str
 
 logger = logging.getLogger(__name__)
@@ -66,7 +68,7 @@ def _logged_in(service: IAMService, username: str):
         service.logout(session)
 
 
-def cmd_admin_init(args: argparse.Namespace) -> None:
+def cmd_admin_init(args: Namespace) -> None:
     service = _service()
     if service.has_users():
         raise IAMError("O sistema já foi inicializado. Use 'user-add' com um ADMIN.")
@@ -74,7 +76,7 @@ def cmd_admin_init(args: argparse.Namespace) -> None:
     console.print(f"[green]ADMIN inicial '{info.username}' criado com sucesso.[/green]")
 
 
-def cmd_login(args: argparse.Namespace) -> None:
+def cmd_login(args: Namespace) -> None:
     service = _service()
     with _logged_in(service, args.username) as session:
         console.print(
@@ -82,11 +84,13 @@ def cmd_login(args: argparse.Namespace) -> None:
         )
 
 
-def cmd_user_add(args: argparse.Namespace) -> None:
+def cmd_user_add(args: Namespace) -> None:
     service = _service()
     with _logged_in(service, args.as_user) as session:
         # Verifica a permissão antes de pedir a senha do novo usuário.
-        service.require_admin(session, action=AuditAction.USER_CREATE, resource_id=args.username)
+        service.require_admin(
+            session, action=AuditAction.USER_CREATE, resource_id=args.username
+        )
         # Ainda não validado pela política de usernames: escapado para o Rich.
         console.print(f"Cadastrando '{escape(args.username)}' ({args.role.value}).")
         info = service.register_user(
@@ -97,7 +101,7 @@ def cmd_user_add(args: argparse.Namespace) -> None:
     )
 
 
-def cmd_user_role(args: argparse.Namespace) -> None:
+def cmd_user_role(args: Namespace) -> None:
     service = _service()
     with _logged_in(service, args.as_user) as session:
         info = service.set_role(session, args.username, args.role)
@@ -106,7 +110,7 @@ def cmd_user_role(args: argparse.Namespace) -> None:
     )
 
 
-def cmd_user_list(args: argparse.Namespace) -> None:
+def cmd_user_list(args: Namespace) -> None:
     service = _service()
     with _logged_in(service, args.as_user) as session:
         users = service.list_users(session)
@@ -127,7 +131,7 @@ def _role(value: str) -> Role:
     try:
         return Role(value.upper())
     except ValueError as err:
-        raise argparse.ArgumentTypeError("papel deve ser ADMIN ou USER") from err
+        raise ArgumentTypeError("papel deve ser ADMIN ou USER") from err
 
 
 def register_iam_commands(subparsers) -> None:
@@ -186,3 +190,110 @@ def register_iam_commands(subparsers) -> None:
         help="Username do ADMIN que executa a operação.",
     )
     p.set_defaults(func=cmd_user_list)
+
+
+def prompt_iam_commands() -> None:
+    """Exibe o menu interativo de Gestão de usuários (IAM)"""
+
+    str_val = questionary_validator(validate_str)
+
+    action = questionary.select(
+        "Gestão de Usuários (IAM) - Escolha uma ação:",
+        choices=[
+            questionary.Choice(
+                "admin-init | Cria o primeiro usuário ADMIN", value="admin-init"
+            ),
+            questionary.Choice(
+                "login | Valida as credenciais de um usuário", value="login"
+            ),
+            questionary.Choice(
+                "user-add | Cadastra um novo usuário (APENAS ADMIN)", value="user-add"
+            ),
+            questionary.Choice(
+                "user-role | Altera o cargo de um usuário (APENAS ADMIN)",
+                value="user-role",
+            ),
+            questionary.Choice(
+                "user-list | Lista todos os usuários cadastrados (APENAS ADMIN)",
+                value="user-list",
+            ),
+            questionary.Separator(),
+            questionary.Choice("<-- Voltar", value=None),
+        ],
+    ).ask()
+
+    if action is None:
+        return
+
+    match action:
+        case "admin-init":
+            username = questionary.text(
+                "Username do primeiro ADMIN:", validate=str_val
+            ).ask()
+            if username is None:
+                return
+            cmd_admin_init(Namespace(username=validate_str(username)))
+
+        case "login":
+            username = questionary.text("Username:", validate=str_val).ask()
+            if username is None:
+                cmd_login(Namespace(username=validate_str(username)))
+
+        case "user-add":
+            answers = questionary.form(
+                as_user=questionary.text("Username do ADMIN: ", validate=str_val),
+                username=questionary.text(
+                    "Username do novo usuário: ", validate=str_val
+                ),
+                role=questionary.select(
+                    "Cargo:",
+                    choices=[
+                        questionary.Choice("USER", value=Role.USER),
+                        questionary.Choice("ADMIN", value=Role.ADMIN),
+                    ],
+                    default=Role.USER,
+                ),
+            ).ask()
+
+            if not answers:
+                return
+
+            cmd_user_add(
+                Namespace(
+                    as_user=validate_str(answers["as_user"]),
+                    username=validate_str(answers["username"]),
+                    role=answers["role"],
+                )
+            )
+
+        case "user-role":
+            answers = questionary.form(
+                as_user=questionary.text("Username do ADMIN:", validate=str_val),
+                username=questionary.text(
+                    "Username do usuário a ter o papel alterado:", validate=str_val
+                ),
+                role=questionary.select(
+                    "Novo cargo:",
+                    choices=[
+                        questionary.Choice("ADMIN", value=Role.ADMIN),
+                        questionary.Choice("USER", value=Role.USER),
+                    ],
+                ),
+            ).ask()
+
+            if not answers:
+                return
+
+            cmd_user_role(
+                Namespace(
+                    as_user=validate_str(answers['as_user']),
+                    username=validate_str(answers['username']),
+                    role=validate_str(answers['role'])
+                )
+            )
+
+        case 'user-list':
+            as_user = questionary.text('Username do ADMIN: ', validate=str_val).ask()
+            if as_user is None:
+                return
+            cmd_user_list(Namespace(as_user=validate_str(as_user)))

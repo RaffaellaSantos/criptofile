@@ -2,6 +2,7 @@ import argparse
 import logging
 from pathlib import Path
 
+import questionary
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -10,6 +11,10 @@ from rich.table import Table
 from app.cli.iam_commands import _logged_in, _service
 from app.model.audit_log_model import AuditAction, AuditLog
 from app.service.audit_service import AUDIT_TRUNCATED
+from app.utils.prompt_helper import (
+    questionary_optional_validator,
+    questionary_validator,
+)
 from app.utils.validator import validate_str
 
 logger = logging.getLogger(__name__)
@@ -125,6 +130,87 @@ def _status(event: AuditLog) -> str:
     if event.status == "SUCCESS":
         return "[green]SUCCESS[/green]"
     return "[red]FAIL[/red]"
+
+
+def prompt_audit_commands() -> None:
+    """Exibe o menu interativo de Auditoria e Logs."""
+    str_val = questionary_validator(validate_str)
+    opt_str_val = questionary_optional_validator(validate_str)
+
+    action = questionary.select(
+        "Auditoria e Logs - Escolha uma ação:",
+        choices=[
+            questionary.Choice(
+                "audit-report | Exibe ou exporta o relatório de logs (ADMIN)",
+                value="audit-report",
+            ),
+            questionary.Separator(),
+            questionary.Choice("<-- Voltar", value=None),
+        ],
+    ).ask()
+
+    if action is None:
+        return
+
+    if action == "audit-report":
+        action_choices = [
+            questionary.Choice("Todas as ações (sem filtro)", value=None),
+            *[questionary.Choice(a.value, value=a.value) for a in AuditAction],
+        ]
+
+        answers = questionary.form(
+            as_user=questionary.text(
+                "Username do ADMIN operador:",
+                validate=str_val,
+            ),
+            user=questionary.text(
+                "Filtrar por usuário (Opcional - Enter para todos):",
+                validate=opt_str_val,
+            ),
+            action_filter=questionary.select(
+                "Filtrar por tipo de ação:",
+                choices=action_choices,
+                default=None,
+            ),
+            export=questionary.select(
+                "Formato de saída:",
+                choices=[
+                    questionary.Choice("Exibir tabela no terminal", value=None),
+                    questionary.Choice("Exportar em JSON", value="json"),
+                    questionary.Choice("Exportar em CEF", value="cef"),
+                ],
+                default=None,
+            ),
+        ).ask()
+
+        if not answers or answers.get("as_user") is None or answers.get("user") is None:
+            return
+
+        output = None
+        if answers["export"] is not None:
+            raw_output = questionary.path(
+                "Caminho do arquivo para salvar (Opcional - Enter para imprimir na"
+                " tela):",
+                validate=opt_str_val,
+            ).ask()
+
+            if raw_output is None:
+                return
+
+            output = validate_str(raw_output.strip()) if raw_output.strip() else None
+
+        raw_user = answers["user"].strip()
+        user_filter = validate_str(raw_user) if raw_user else None
+
+        cmd_audit_report(
+            argparse.Namespace(
+                as_user=validate_str(answers["as_user"]),
+                user=user_filter,
+                action=answers["action_filter"],
+                export=answers["export"],
+                output=output,
+            )
+        )
 
 
 def register_audit_commands(subparsers) -> None:

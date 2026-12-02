@@ -1,8 +1,10 @@
-import argparse
 import logging
 import sys
 import textwrap
+from argparse import ArgumentParser, Namespace
+from collections.abc import Callable
 
+import questionary
 from alembic.util import CommandError
 from rich.console import Console
 from rich.markup import escape
@@ -10,19 +12,23 @@ from rich.panel import Panel
 from rich_argparse import RawDescriptionRichHelpFormatter, RichHelpFormatter
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from app.cli.audit_commands import register_audit_commands
-from app.cli.file_cryptography_commands import register_file_crypography_commands
-from app.cli.iam_commands import register_iam_commands
+from app.cli.audit_commands import prompt_audit_commands, register_audit_commands
+from app.cli.file_cryptography_commands import (
+    prompt_file_cryptography_commands,
+    register_file_cryptography_commands,
+)
+from app.cli.iam_commands import prompt_iam_commands, register_iam_commands
 from app.exceptions.audit_exceptions import AuditError
 from app.exceptions.file_cryptography_exceptions import FileCryptofileError
 from app.exceptions.iam_exceptions import IAMError
+from app.utils.prompt_helper import questionary_validator
 from app.utils.validator import abs_path, define_name, validate_path
 
 logger = logging.getLogger(__name__)
 console = Console()
 
 
-class ArgumentParserPT(argparse.ArgumentParser):
+class ArgumentParserPT(ArgumentParser):
     """Classe personalizada para traduzir mensagens de erro para português."""
 
     def error(self, message):
@@ -36,7 +42,7 @@ class ArgumentParserPT(argparse.ArgumentParser):
         self.exit(2)
 
 
-def print_file_info(args: argparse.Namespace) -> None:
+def print_file_info(args: Namespace) -> None:
     """Imprime as informações coletadas do arquivo fornecido."""
     path_obj = args.path
 
@@ -106,10 +112,112 @@ def build_parser():
     parser_info.set_defaults(func=print_file_info)
 
     register_iam_commands(subparsers)
-    register_file_crypography_commands(subparsers)
+    register_file_cryptography_commands(subparsers)
     register_audit_commands(subparsers)
 
     return parser
+
+
+def prompt_file_info() -> None:
+    raw_path = questionary.path(
+        "Informe o caminho do arquivo:", validate=questionary_validator(validate_path)
+    ).ask()
+
+    if raw_path is None:
+        return
+    print_file_info(Namespace(path=validate_path(raw_path)))
+
+
+def run_interactive() -> None:
+    """Loop interativo utilizando questionary, acionado quando nenhum argumento é passado."""
+
+    console.print(
+        Panel(
+            "[bold green]CriptoFile CLI[/bold green] — Modo Interativo\n"
+            "[dim]Dica: você também pode passar comandos direto no terminal (ex.:"
+            " criptofile --help)[/dim]",
+            border_style="green",
+            expand=False,
+        )
+    )
+
+    while True:
+        module = questionary.select(
+            "\nMenu Principal - Selecione o Módulo:",
+            choices=[
+                questionary.Choice("1. Gestão de Usuários (IAM)", value="iam"),
+                questionary.Choice("2. Criptografia e Arquivos", value="crypto"),
+                questionary.Choice("3. Auditoria e Logs", value="audit"),
+                questionary.Choice("4. Informações de um arquivo", value="info"),
+                questionary.Separator(),
+                questionary.Choice("Sair", value="exit"),
+            ],
+        ).ask()
+
+        if module is None or module == "exit":
+            console.print("[dim]Encerando Criptofile CLI...[/dim]")
+            break
+
+        actions = {
+            "iam": prompt_iam_commands,
+            "crypto": prompt_file_cryptography_commands,
+            "audit": prompt_audit_commands,
+            "info": prompt_file_info,
+        }
+
+        _execute_safely(actions[module], exit_on_error=False)
+
+
+def _execute_safely(action: Callable[[], None], exit_on_error: bool) -> None:
+    """Centraliza o tratamento de exceções para ambos os modos."""
+    try:
+        action()
+    except IAMError as err:
+        logger.error(err)
+        if exit_on_error:
+            sys.exit(1)
+    except (FileCryptofileError, OSError) as err:
+        logger.error(err)
+        if exit_on_error:
+            sys.exit(1)
+    except AuditError as err:
+        logger.error(f"Falha na configuração da auditoria: {err}")
+        if exit_on_error:
+            sys.exit(1)
+    except EOFError:
+        logger.error(
+            "Nenhuma senha informada: o comando precisa de um terminal interativo "
+            "(no Docker, use `docker compose run -it`)."
+        )
+        if exit_on_error:
+            sys.exit(1)
+    except OperationalError as err:
+        logger.debug("Falha de conexão com o banco.", exc_info=err)
+        reason = str(getattr(err, "orig", err)).strip().splitlines()[-1]
+        logger.error(
+            "Não foi possível conectar ao banco de dados. "
+            "Verifique se ele está rodando e se o DATABASE_URL do .env está"
+            f" correto.\n  Motivo: {reason}"
+        )
+        if exit_on_error:
+            sys.exit(1)
+    except CommandError as err:
+        logger.error(f"Falha ao aplicar as migrações do banco: {err}")
+        if exit_on_error:
+            sys.exit(1)
+    except SQLAlchemyError as err:
+        logger.debug("Erro de banco de dados.", exc_info=err)
+        reason = str(getattr(err, "orig", err)).strip().splitlines()[-1]
+        logger.error(
+            "Erro no banco de dados. Verifique se as migrações estão atualizadas.\n"
+            f"  Motivo: {reason}"
+        )
+        if exit_on_error:
+            sys.exit(1)
+    except ValueError as err:
+        logger.error(err)
+        if exit_on_error:
+            sys.exit(1)
 
 
 def run() -> None:
@@ -117,59 +225,16 @@ def run() -> None:
     parser = build_parser()
 
     if len(sys.argv) == 1:
-        parser.print_help()
-        sys.exit(0)
+        run_interactive()
+        return
 
     args = parser.parse_args()
 
     # Sem subcomando não há args.path: só a ajuda faz sentido.
-    if args.command is None:
-        parser.print_help()
-        sys.exit(0)
+    parser = build_parser()
+    args = parser.parse_args()
 
     if hasattr(args, "func"):
-        try:
-            args.func(args)
-        except IAMError as err:
-            logger.error(err)
-            sys.exit(1)
-        except (FileCryptofileError, OSError) as err:
-            # Rede de segurança: falhas de arquivo não tratadas pelo comando
-            # encerram com mensagem amigável em vez de traceback.
-            logger.error(err)
-            sys.exit(1)
-        except AuditError as err:
-            logger.error(f"Falha na configuração da auditoria: {err}")
-            sys.exit(1)
-        except EOFError:
-            # getpass sem terminal interativo (ex.: `docker compose run` sem -it).
-            logger.error(
-                "Nenhuma senha informada: o comando precisa de um terminal interativo "
-                "(no Docker, use `docker compose run -it`)."
-            )
-            sys.exit(1)
-        except OperationalError as err:
-            logger.debug("Falha de conexão com o banco.", exc_info=err)
-            reason = str(getattr(err, "orig", err)).strip().splitlines()[-1]
-            logger.error(
-                "Não foi possível conectar ao banco de dados. "
-                "Verifique se ele está rodando e se o DATABASE_URL do .env está correto.\n"
-                f"  Motivo: {reason}"
-            )
-            sys.exit(1)
-        except CommandError as err:
-            logger.error(f"Falha ao aplicar as migrações do banco: {err}")
-            sys.exit(1)
-        except SQLAlchemyError as err:
-            logger.debug("Erro de banco de dados.", exc_info=err)
-            reason = str(getattr(err, "orig", err)).strip().splitlines()[-1]
-            logger.error(
-                "Erro no banco de dados. Verifique se as migrações estão atualizadas.\n"
-                f"  Motivo: {reason}"
-            )
-            sys.exit(1)
-        except ValueError as err:
-            logger.error(err)
-            sys.exit(1)
+        _execute_safely(lambda: args.func(args), exit_on_error=True)
     else:
         parser.print_help()

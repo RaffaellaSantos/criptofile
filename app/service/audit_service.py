@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session as DBSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import data_dir, settings
+from app.core.notifier import alert
 from app.exceptions.audit_exceptions import AuditError
 from app.model.audit_log_model import AuditAction, AuditLog, AuditStatus
 
@@ -346,6 +347,7 @@ class AuditService:
                     "AUDIT_TAMPER: evento '%s' (%s) foi adulterado.",
                     event.event_id,
                     event.action_type,
+                    extra=alert("AUDIT_TAMPER"),
                 )
                 forged.append(event.event_id)
             elif (
@@ -358,6 +360,7 @@ class AuditService:
                     "AUDIT_GAP: o evento anterior a '%s' (%s) foi removido do log.",
                     event.event_id,
                     event.action_type,
+                    extra=alert("AUDIT_GAP"),
                 )
                 forged.append(event.event_id)
 
@@ -370,7 +373,8 @@ class AuditService:
             ):
                 logger.error(
                     "AUDIT_TRUNCATED: a ponta registrada do log não existe mais no banco: "
-                    "os eventos mais recentes foram removidos (ou o registro da ponta foi adulterado)."
+                    "os eventos mais recentes foram removidos (ou o registro da ponta foi adulterado).",
+                    extra=alert("AUDIT_TRUNCATED"),
                 )
                 forged.append(AUDIT_TRUNCATED)
         return forged

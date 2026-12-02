@@ -49,6 +49,11 @@ BOB_PW = "Bob123456"
 TEST_HMAC_KEY = bytes(range(32))
 
 
+def _alerts(caplog) -> set[str]:
+    """Códigos de alerta (notificação ao técnico) presentes nos logs capturados."""
+    return {r.alert for r in caplog.records if getattr(r, "alert", None)}
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     """Serviço de criptografia com workspace isolado e chaves geradas para ADMIN e BOB."""
@@ -148,7 +153,7 @@ def test_encrypt_fail_records_failure_event(env):
     assert '"reason": "usuário alvo inexistente"' in event.details
 
 
-def test_tampered_decrypt_records_integrity_violation(env):
+def test_tampered_decrypt_records_integrity_violation(env, caplog):
     factory, crypto, _, session, _, tmp_path = env
     enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
@@ -163,6 +168,7 @@ def test_tampered_decrypt_records_integrity_violation(env):
     alert = _last_event(factory, AuditAction.INTEGRITY_VIOLATION)
     assert alert.status == AuditStatus.FAIL
     assert "GCM" in alert.details
+    assert "INTEGRITY_FAIL" in _alerts(caplog)
 
 
 def test_hash_divergence_records_integrity_violation(env):
@@ -893,7 +899,7 @@ def test_enc_without_registered_metadata_is_rejected(env):
     assert '"reason": "arquivo sem metadados registrados"' in event.details
 
 
-def test_corrupted_private_key_records_failure(env):
+def test_corrupted_private_key_records_failure(env, caplog):
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     enc_path = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf"), target_username="bob"
@@ -907,9 +913,10 @@ def test_corrupted_private_key_records_failure(env):
     assert event.status == AuditStatus.FAIL
     assert '"reason": "chave privada corrompida ou adulterada"' in event.details
     assert os.path.exists(enc_path)
+    assert "KEK_FAIL" in _alerts(caplog)
 
 
-def test_tampered_wrapped_dek_is_rejected(env):
+def test_tampered_wrapped_dek_is_rejected(env, caplog):
     """DEK envolvida adulterada no banco não abre o arquivo (envelope)."""
     factory, crypto, _, session, _, tmp_path = env
     enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
@@ -925,6 +932,7 @@ def test_tampered_wrapped_dek_is_rejected(env):
 
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert '"reason": "DEK do registro inválida para este usuário"' in event.details
+    assert "DEK_FAIL" in _alerts(caplog)
 
 
 def test_update_with_missing_content_records_failure(env):

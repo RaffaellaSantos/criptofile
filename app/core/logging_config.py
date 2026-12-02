@@ -4,6 +4,7 @@ import logging.config
 import re
 from typing import ClassVar
 
+from app.core import notifier
 from app.core.config import data_dir
 
 # Controles C0 e DEL, exceto quebra de linha e tabulação (usadas nas mensagens).
@@ -42,6 +43,12 @@ class ColorFormatter(logging.Formatter):
         safe = logging.makeLogRecord(record.__dict__)
         safe.msg = _escape_control_chars(record.getMessage())
         safe.args = None
+        # Tracebacks ficam no app.log (e na notificação ao técnico), não no
+        # terminal do usuário.
+        if record.exc_info:
+            safe.msg += " (detalhes no app.log)"
+        safe.exc_info = None
+        safe.exc_text = None
         return formatter.format(safe)
 
 
@@ -95,5 +102,13 @@ def setup_logging():
             "level": logging.DEBUG,
         },
     }
+
+    # Notificação ao técnico: só com SMTP e destinatário configurados.
+    if notifier.is_configured():
+        logging_config["handlers"]["alert"] = {
+            "()": notifier.EmailAlertHandler,
+            "level": logging.WARNING,
+        }
+        logging_config["root"]["handlers"].append("alert")
 
     logging.config.dictConfig(logging_config)

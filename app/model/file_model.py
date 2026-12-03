@@ -71,6 +71,12 @@ class File(Base):
             f"sha256_hash={self.sha256_hash!r})"
         )
 
+    @staticmethod
+    def generate_storage_key(user_id: str) -> str:
+        """Gera UUID para não expor nome real do arquivo"""
+        file_uuid = str(uuid.uuid4())
+        return f"users/{user_id}/{file_uuid}.enc"
+
 
 class FilePermission(Base):
     """Tabela de permissões e DEKs envolvidas (Envelope Encryption, 03.2/04.2).

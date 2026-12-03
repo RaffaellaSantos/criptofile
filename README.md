@@ -19,7 +19,7 @@ A aplicação utiliza criptografia avançada (AES-256-GCM) e um modelo de *Envel
 
 - **Linguagem:** Python 3.13
 - **Criptografia:** [pycryptodome](https://github.com/Legrandin/pycryptodome) (AES-256-GCM, RSA-OAEP, SHA-256) e [argon2-cffi](https://github.com/hynek/argon2-cffi) (Argon2id)
-- **Banco de Dados:** PostgreSQL (via SQLAlchemy e psycopg2)
+- **Banco de Dados:** PostgreSQL (via SQLAlchemy e psycopg2) | [SILO/MINIO](https://silo.pgsty.com/)
 - **Migrações:** Alembic
 - **Testes:** pytest
 - **Gerenciamento de Dependências:** [uv](https://github.com/astral-sh/uv)
@@ -66,9 +66,14 @@ Antes de começar, certifique-se de ter instalado em sua máquina:
    O `.env` e o diretório de dados são localizados a partir da raiz do projeto: o resultado é o mesmo qualquer que seja a pasta de onde o comando é executado.
    O `DATABASE_URL` acima aponta para o serviço `db` do Compose. Para rodar comandos fora do Docker, troque `@db` por `@localhost`. Se já houver um PostgreSQL instalado na máquina usando a porta 5432, troque `POSTGRES_PORT` e a porta do `DATABASE_URL` para outra (ex.: 5433).
 
-3. Suba os containers:
+3. Suba os containers do banco e do SILO:
    ```bash
    docker-compose up -d --build
+   cd silo-storage
+   docker-compose up -d --build
+   cd ..
+   chmod +x start_silo.sh
+   ./silo-storage/start_silo.sh
    ```
    O Compose sobe o banco (`db`), aplica as migrações automaticamente (`migrate`) e o serviço da aplicação (`app`). Os comandos rodam dentro do container; use `-it`, pois as senhas são pedidas de forma interativa:
    ```bash
@@ -120,7 +125,9 @@ Antes de começar, certifique-se de ter instalado em sua máquina:
 
 ## 💻 Como Usar
 
-A interface de linha de comando possui os seguintes comandos:
+O sistema possui dois tipos de CLI, para utilizar uma CLI interativa utilize `uv run criptofile`.
+
+A interface de linha de comando com argument parser pode ser utilizada da seguinte forma:
 
 ### Gestão de Usuários (Módulo IAM)
 
@@ -246,6 +253,7 @@ app/
 ├── exceptions/     # Exceções de cada módulo
 ├── model/          # Modelos SQLAlchemy (users, files, file_permissions, audit_log)
 ├── service/        # Regras de negócio (IAM, criptografia, auditoria)
+├── silo-storage/   # Infra necessária para o SILO
 └── utils/          # Utilitários (validação, primitivas criptográficas)
 migrations/         # Migrações Alembic
 tests/              # Testes (pytest)

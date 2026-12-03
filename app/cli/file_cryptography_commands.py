@@ -193,8 +193,9 @@ def handle_list(args: Namespace) -> None:
         return
 
     table = Table(title=f"Arquivos acessíveis por '{session.username}'")
+    table.add_column("File ID", style="cyan", no_wrap=True)
     table.add_column("Arquivo")
-    table.add_column("Caminho .enc", style="dim", overflow="fold")
+    table.add_column("Caminho no SILO (.enc)", style="dim", overflow="fold")
     table.add_column("Dono")
     table.add_column("Acesso")
     for file in files:
@@ -204,6 +205,7 @@ def handle_list(args: Namespace) -> None:
             else file.owner_username
         )
         table.add_row(
+            file.file_id,
             escape(file.original_name),
             escape(file.encrypted_path),
             owner,
@@ -241,7 +243,7 @@ def prompt_file_cryptography_commands() -> None:
                 "file-list | Lista todos os arquivos do usuário", value="file-list"
             ),
             questionary.Choice(
-                "verify | Verifica a integridade do arquivo .enc", value="vverify"
+                "verify | Verifica a integridade do arquivo .enc", value="verify"
             ),
             questionary.Separator(),
             questionary.Choice("<-- Voltar", value=None),
@@ -293,13 +295,14 @@ def prompt_file_cryptography_commands() -> None:
                     path=validate_path(answers["path"]),
                     username=validate_str(answers["username"]),
                     target=target,
+                    output=None,
                 )
             )
 
         case "decrypt":
             answers = questionary.form(
-                path=questionary.path(
-                    "Caminho do arquivo a ser descriptografado", validate=path_val
+                path=questionary.text(
+                    "Caminho no SILO (users/...) ou file_id:", validate=str_val
                 ),
                 username=questionary.text("Username:", validate=str_val),
             ).ask()
@@ -309,15 +312,16 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_decrypt(
                 Namespace(
-                    path=validate_path(answers["path"]),
+                    path=validate_str(answers["path"]),
                     username=validate_str(answers["username"]),
+                    output=None,
                 )
             )
 
         case "share":
             answers = questionary.form(
-                path=questionary.path(
-                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                path=questionary.text(
+                    "Caminho no SILO (users/...) ou file_id:", validate=str_val
                 ),
                 username=questionary.text("Username:", validate=str_val),
                 target=questionary.text(
@@ -333,7 +337,7 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_share(
                 Namespace(
-                    path=validate_path(answers["path"]),
+                    path=validate_str(answers["path"]),
                     username=validate_str(answers["username"]),
                     target=validate_str(answers["target"]),
                     permission=answers["permission"],
@@ -342,11 +346,11 @@ def prompt_file_cryptography_commands() -> None:
 
         case "update":
             answers = questionary.form(
-                path=questionary.path(
-                    "Caminho do arquivo encriptado (.enc)", validate=path_val
+                path=questionary.text(
+                    "Caminho no SILO (users/...) ou file_id:", validate=str_val
                 ),
                 content=questionary.path(
-                    "Caminho do arquivo com o novo conteúdo", validate=path_val
+                    "Caminho do arquivo local com o novo conteúdo", validate=path_val
                 ),
                 username=questionary.text("Username:", validate=str_val),
             ).ask()
@@ -356,7 +360,7 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_update(
                 Namespace(
-                    path=validate_path(answers["path"]),
+                    path=validate_str(answers["path"]),
                     content=validate_path(answers["content"]),
                     username=validate_str(answers["username"]),
                 )
@@ -364,8 +368,8 @@ def prompt_file_cryptography_commands() -> None:
 
         case "revoke":
             answers = questionary.form(
-                path=questionary.path(
-                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                path=questionary.text(
+                    "Caminho no SILO (users/...) ou file_id:", validate=str_val
                 ),
                 username=questionary.text("Username:", validate=str_val),
                 target=questionary.text(
@@ -378,7 +382,7 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_revoke(
                 Namespace(
-                    path=validate_path(answers["path"]),
+                    path=validate_str(answers["path"]),
                     username=validate_str(answers["username"]),
                     target=validate_str(answers["target"]),
                 )
@@ -392,10 +396,10 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_list(Namespace(username=validate_str(username)))
 
-        case "varify":
+        case "verify":
             answers = questionary.form(
-                path=questionary.path(
-                    "Caminho do arquivo criptografado (.enc)", validate=path_val
+                path=questionary.text(
+                    "Caminho no SILO (users/...) ou file_id:", validate=str_val
                 ),
                 username=questionary.text("Username:", validate=str_val),
             ).ask()
@@ -405,7 +409,7 @@ def prompt_file_cryptography_commands() -> None:
 
             handle_verify(
                 Namespace(
-                    path=validate_path(answers["path"]),
+                    path=validate_str(answers["path"]),
                     username=validate_str(answers["username"]),
                 )
             )

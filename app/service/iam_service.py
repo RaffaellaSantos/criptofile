@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from app.core import security
+from app.core.config import data_dir
 from app.core.notifier import alert
 from app.core.session import Session, SessionManager
 from app.exceptions.iam_exceptions import (
@@ -22,8 +24,11 @@ from app.exceptions.iam_exceptions import (
     UserNotFoundError,
 )
 from app.model.audit_log_model import AuditAction, AuditLog, AuditStatus
+from app.model.file_model import FilePermission, WrapAlg
 from app.model.user_model import Role, User
 from app.service.audit_service import AuditService
+from app.service.file_cryptography_service import PRIVATE_KEY_NAME, _write_temp_file
+from app.utils.cryptography_utils import decrypt_with_kek, encrypt_with_kek
 
 logger = logging.getLogger(__name__)
 
@@ -446,3 +451,121 @@ class IAMService:
             },
         )
         return events
+
+    def change_password(
+        self,
+        username: str,
+        current_password: str,
+        new_password: str,
+    ) -> None:
+        """
+        Altera a senha do usuário, gera um novo salt/hash e re-encripta sua
+        chave privada local e todas as DEKs envolvidas com KEK no banco.
+        """
+        username = username.strip()
+        if current_password == new_password:
+            raise IAMError("A nova senha deve ser diferente da senha atual.")
+
+        with self._db() as db:
+            user = db.scalar(select(User).where(User.username == username))
+            if user is None:
+                security.verify_password(current_password, _DUMMY_SALT, _DUMMY_HASH)
+                self.audit.record(
+                    AuditAction.PASSWORD_CHANGE,
+                    username=username,
+                    status=AuditStatus.FAIL,
+                    details={"reason": "usuário inexistente"},
+                )
+                raise AuthenticationError("Usuário ou senha atual inválidos.")
+
+            failures = self._consecutive_failures(db, user.username, _utcnow())
+            if len(failures) > MAX_LOGIN_FAILURES:
+                raise AccountLockedError(
+                    "Conta temporariamente bloqueada por excesso de tentativas falhas."
+                )
+
+            old_kek = security.verify_password(
+                current_password,
+                bytes.fromhex(user.salt),
+                bytes.fromhex(user.password_hash),
+            )
+            if old_kek is None:
+                self.audit.record(
+                    AuditAction.PASSWORD_CHANGE,
+                    user_id=user.user_id,
+                    username=user.username,
+                    status=AuditStatus.FAIL,
+                    details={"reason": "senha atual incorreta"},
+                )
+                self._check_brute_force(user)
+                raise AuthenticationError("Usuário ou senha atual inválidos.")
+
+            # Valida política de força da nova senha (levanta IAMError se inválida)
+            security.validate_password(new_password, user.username)
+
+            # Gera novo salt e deriva o novo hash de autenticação e a nova KEK
+            new_salt = security.generate_salt()
+            new_hash, new_kek = security.derive_credentials(new_password, new_salt)
+
+            # 1. Re-encripta a chave privada local (private.pem), se existir
+            workspace = data_dir() / "workspace" / user.username
+            priv_path = workspace / PRIVATE_KEY_NAME
+            tmp_key_path = None
+            if priv_path.exists():
+                try:
+                    encrypted_priv = priv_path.read_bytes()
+                    raw_priv = decrypt_with_kek(encrypted_priv, old_kek)
+                    tmp_key_path = _write_temp_file(
+                        str(workspace),
+                        encrypt_with_kek(raw_priv, new_kek),
+                        kind="key",
+                    )
+                except Exception as e:
+                    self.audit.record(
+                        AuditAction.PASSWORD_CHANGE,
+                        user_id=user.user_id,
+                        username=user.username,
+                        status=AuditStatus.FAIL,
+                        details={"reason": "falha ao re-encriptar chave privada"},
+                    )
+                    raise RuntimeError(
+                        "Não foi possível re-encriptar a chave privada local."
+                    ) from e
+
+            try:
+                # 2. Re-encripta todas as DEKs envolvidas com KEK no banco
+                kek_grants = db.scalars(
+                    select(FilePermission).where(
+                        FilePermission.user_id == user.user_id,
+                        FilePermission.wrap_alg == WrapAlg.KEK.value,
+                    )
+                ).all()
+
+                for grant in kek_grants:
+                    raw_dek = decrypt_with_kek(grant.wrapped_dek, old_kek)
+                    grant.wrapped_dek = encrypt_with_kek(raw_dek, new_kek)
+
+                # 3. Atualiza salt e hash da senha no banco
+                user.salt = new_salt.hex()
+                user.password_hash = new_hash.hex()
+                db.commit()
+
+                # 4. Substitui atomicamente o private.pem no disco após o commit
+                if tmp_key_path is not None:
+                    os.replace(tmp_key_path, str(priv_path))
+                    tmp_key_path = None
+
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                if tmp_key_path is not None and os.path.exists(tmp_key_path):
+                    os.remove(tmp_key_path)
+
+            logger.info("PASSWORD_CHANGE: senha alterada para '%s'.", user.username)
+            self.audit.record(
+                AuditAction.PASSWORD_CHANGE,
+                user_id=user.user_id,
+                username=user.username,
+                details={"rekeyed_files": len(kek_grants)},
+            )

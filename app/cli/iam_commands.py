@@ -6,7 +6,9 @@ from contextlib import contextmanager
 import questionary
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 from rich.table import Table
+from rich_argparse import RichHelpFormatter
 
 from app.core.config import PROJECT_ROOT
 from app.core.session import Session
@@ -127,6 +129,37 @@ def cmd_user_list(args: Namespace) -> None:
     console.print(table)
 
 
+def cmd_change_password(args: Namespace) -> None:
+    """Altera a senha do usuário e atualiza o envolvimento de suas chaves."""
+    iam = _service()
+    current_password = questionary.password("Senha atual:").ask()
+    if not current_password:
+        return
+
+    new_password = questionary.password("Nova senha:").ask()
+    if not new_password:
+        return
+
+    confirm_password = questionary.password("Confirme a nova senha:").ask()
+    if new_password != confirm_password:
+        console.print("[bold red]Erro:[/bold red] As senhas informadas não coincidem.")
+        raise SystemExit(1)
+
+    try:
+        iam.change_password(args.username, current_password, new_password)
+        console.print(
+            Panel(
+                f"[green]Senha de '{escape(args.username)}' alterada com sucesso![/green]\n"
+                "[dim]Chave privada e permissões de arquivos atualizadas para a nova senha.[/dim]",
+                title="[bold green]Alteração de Senha[/bold green]",
+                expand=False,
+            )
+        )
+    except (IAMError, RuntimeError) as e:
+        console.print(f"[bold red]Erro:[/bold red] {escape(str(e))}")
+        raise SystemExit(1) from e
+
+
 def _role(value: str) -> Role:
     try:
         return Role(value.upper())
@@ -191,6 +224,14 @@ def register_iam_commands(subparsers) -> None:
     )
     p.set_defaults(func=cmd_user_list)
 
+    parser_passwd = subparsers.add_parser(
+        "change-password",
+        help="Altera a senha de um usuário e re-encripta suas chaves",
+        formatter_class=RichHelpFormatter,
+    )
+    parser_passwd.add_argument("-u", "--username", type=validate_str, required=True)
+    parser_passwd.set_defaults(func=cmd_change_password)
+
 
 def prompt_iam_commands() -> None:
     """Exibe o menu interativo de Gestão de usuários (IAM)"""
@@ -216,6 +257,10 @@ def prompt_iam_commands() -> None:
             questionary.Choice(
                 "user-list | Lista todos os usuários cadastrados (APENAS ADMIN)",
                 value="user-list",
+            ),
+            questionary.Choice(
+                "change-password | Altera a senha de um usuário",
+                value="change-password",
             ),
             questionary.Separator(),
             questionary.Choice("<-- Voltar", value=None),
@@ -286,14 +331,20 @@ def prompt_iam_commands() -> None:
 
             cmd_user_role(
                 Namespace(
-                    as_user=validate_str(answers['as_user']),
-                    username=validate_str(answers['username']),
-                    role=validate_str(answers['role'])
+                    as_user=validate_str(answers["as_user"]),
+                    username=validate_str(answers["username"]),
+                    role=validate_str(answers["role"]),
                 )
             )
 
-        case 'user-list':
-            as_user = questionary.text('Username do ADMIN: ', validate=str_val).ask()
+        case "user-list":
+            as_user = questionary.text("Username do ADMIN: ", validate=str_val).ask()
             if as_user is None:
                 return
             cmd_user_list(Namespace(as_user=validate_str(as_user)))
+
+        case "change-password":
+            username = questionary.text("Username:", validate=str_val).ask()
+            if not username:
+                return
+            cmd_change_password(Namespace(username=validate_str(username)))

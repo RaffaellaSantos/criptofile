@@ -3,7 +3,6 @@
 Após a autenticação é gerado um token temporário aleatório. O registro de
 sessões vive somente no processo da CLI e desaparece ao término da execução.
 """
-
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -12,6 +11,7 @@ from app.exceptions.iam_exceptions import AuthenticationError, AuthorizationErro
 from app.model.user_model import Role
 
 SESSION_TTL = timedelta(minutes=15)
+SERVICE_NAME = "cli_crypto_vault"
 
 
 def _wipe(buffer: bytearray) -> None:

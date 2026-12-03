@@ -72,7 +72,7 @@ def build_parser():
             [bold green]Autores:[/bold green] Adriana Raffaella | Davi Aguiar | Guilherme Moraes | Henrique Furtado
         """),
         epilog=textwrap.dedent("""
-            [bold green]Exemplos de Uso:[/bold green]
+            [bold green]Exemplos de Uso por argument parser:[/bold green]
 
             [bold blue]Gestão de Usuários (IAM):[/bold blue]
               criptofile admin-init -u admin                    [dim]# Cria o primeiro ADMIN[/dim]
@@ -82,6 +82,7 @@ def build_parser():
               criptofile user-list --as admin                   [dim]# Lista os usuários cadastrados[/dim]
               criptofile audit-report --as admin                [dim]# Relatório de logs (apenas ADMIN)[/dim]
               criptofile alert-test --as admin                  [dim]# E-mail de teste ao técnico (apenas ADMIN)[/dim]
+              uv run criptofile change-password -u alice        [dim]# Muda a senha do usuário [/dim]
 
             [bold blue]Criptografia e Arquivos:[/bold blue]
               criptofile genkeys -u alice                       [dim]# Gera o par de chaves RSA na sua pasta[/dim]

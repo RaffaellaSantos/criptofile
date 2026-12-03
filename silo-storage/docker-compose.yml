@@ -1,0 +1,19 @@
+services:
+  silo:
+    image: pgsty/silo:latest
+    container_name: ${SILO_CONTAINER:-pgsty-silo}
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-admin_silo_root}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-TroquePorUmaSenhaForteComMinimo16Caracteres!}
+    volumes:
+      - ./data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

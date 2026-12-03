@@ -37,8 +37,14 @@ class Settings(BaseSettings):
     SMTP_SSL: bool = False
     # Janela (s) em que o mesmo tipo de alerta não é reenviado; 0 desativa.
     ALERT_COOLDOWN_SECONDS: int = 300
+    # Configurações do PGSTY SILO
+    SILO_ENDPOINT: str = "localhost:9000"
+    SILO_BUCKET: str = "vault-files"
+    SILO_SECURE: bool = False
+    SILO_APP_ACCESS_KEY: str = "criptofile_app_service"
+    SILO_APP_SECRET_KEY: str = "SenhaSeguraAppStorage2026!"
     # .env da raiz do projeto, independentemente da pasta atual.
-    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env")
+    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", extra='ignore')
 
 
 settings = Settings()

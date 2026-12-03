@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import io
 import logging
 import os
 import stat
@@ -10,12 +11,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, TypeVar
 
+from minio import S3Error
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session as DBSession
 
-from app.core.config import data_dir
+from app.core.config import data_dir, settings
 from app.core.notifier import alert
 from app.core.session import Session, SessionManager
+from app.core.storage_config import get_silo_client
 from app.exceptions import (
     IntegrityError,
     InvalidKeyError,
@@ -74,7 +77,7 @@ class FileEntry:
 
     file_id: str
     original_name: str
-    encrypted_path: str
+    encrypted_path: str  # Armazena a storage_key no SILO
     # Permissão concedida a este usuário: READ ou MODIFY (03.2).
     permission: str
     owner_username: str
@@ -263,6 +266,8 @@ class VerifyResult:
 class _Access:
     """Metadados do arquivo e a concessão do usuário da sessão, lidos juntos."""
 
+    file_id: str
+    storage_key: str
     original_name: str
     sha256_hash: str
     version: int
@@ -302,11 +307,69 @@ class FileCryptoService:
         self.audit = audit_service or AuditService(session_factory)
 
     def _get_user_workspace(self, username: str) -> str:
-        """Retorna o caminho do workspace isolado do usuário, criando-o se não existir."""
+        """Retorna o caminho do workspace isolado do usuário, criando-o se não existir (usado apenas para private.pem e saída padrão de descriptografia)."""
         path = str(data_dir() / "workspace" / username)
         os.makedirs(path, exist_ok=True)
         os.chmod(path, 0o700)
         return path
+
+    def _silo_put(self, storage_key: str, payload: bytes) -> None:
+        client = get_silo_client()
+        stream = io.BytesIO(payload)
+        client.put_object(
+            bucket_name=settings.SILO_BUCKET,
+            object_name=storage_key,
+            data=stream,
+            length=len(payload),
+            content_type="application/octet-stream",
+        )
+
+    def _silo_get(self, storage_key: str) -> bytes:
+        client = get_silo_client()
+        response = None
+        try:
+            response = client.get_object(
+                bucket_name=settings.SILO_BUCKET,
+                object_name=storage_key,
+            )
+            return response.read()
+        finally:
+            if response is not None:
+                response.close()
+                response.release_conn()
+
+    def _silo_delete(self, storage_key: str) -> None:
+        client = get_silo_client()
+        client.remove_object(
+            bucket_name=settings.SILO_BUCKET,
+            object_name=storage_key,
+        )
+
+    def _resolve_file_id(
+        self, session: Session, identifier: str, action: AuditAction
+    ) -> str:
+        """
+        Resolve o identificador informado pelo usuário (pode ser a `storage_key`
+        do SILO ex: 'users/<id>/<uuid>.enc' ou diretamente o `file_id` UUID).
+        """
+        cleaned = identifier.strip()
+        with self._db() as db:
+            row = db.scalar(select(File).where(File.encrypted_path == cleaned))
+            if row is not None:
+                return row.file_id
+
+            try:
+                parsed_uuid = str(uuid.UUID(cleaned))
+                row = db.get(File, parsed_uuid)
+                if row is not None:
+                    return row.file_id
+            except ValueError:
+                pass
+
+        self._audit_fail(session, action, identifier, "arquivo .enc inexistente no registro")
+        raise CryptoFileNotFoundError(
+            f"Arquivo encriptado '{identifier}' não encontrado no repositório."
+        )
 
     def generate_keys(self, session: Session, force: bool = False) -> str:
         """
@@ -483,26 +546,13 @@ class FileCryptoService:
         file_id = str(uuid.uuid4())
         dek = generate_dek()
 
-        # Destino do .enc: pedido explicitamente ou workspace do alvo.
-        try:
-            if output_path:
-                final_out = abs_path(output_path)
-                os.makedirs(os.path.dirname(final_out), exist_ok=True)
-            else:
-                workspace = self._get_user_workspace(target)
-                final_out = os.path.join(
-                    workspace, os.path.basename(absolute_path) + ".enc"
-                )
-        except OSError as e:
-            logger.error("ERRO_OS: Falha de permissão ao criar destino: %s", e)
-            self._audit_encrypt_fail(
-                session, file_path, target, "falha de permissão ao ler/escrever"
-            )
-            raise FilePermissionError(f"Sem permissão de acesso ao arquivo: {e}") from e
+        # Gera chave de armazenamento isolada por UUID no SILO (nunca expõe o nome original)
+        storage_key = (
+            output_path.strip()
+            if output_path
+            else File.generate_storage_key(target_user.user_id)
+        )
 
-        # Envelope: uma linha de permissão por usuário autorizado. Para o alvo
-        # externo usa-se RSA (a KEK dele é desconhecida do remetente); o próprio
-        # usuário da sessão mantém a DEK sob a sua KEK.
         permissions = [
             FilePermission(
                 file_id=file_id,
@@ -536,32 +586,27 @@ class FileCryptoService:
                 )
             )
 
+        # Cifra o arquivo em memória e envia direto ao SILO sem salvar .enc local
+        enc_buffer = io.BytesIO()
+        enc_buffer.write(file_id.encode("ascii"))
         try:
-            # Nunca sobrescreve um .enc existente: isso destruiria o conteúdo
-            # cifrado anterior e deixaria os metadados dele órfãos.
-            with (
-                open(absolute_path, "rb") as source_file,
-                _new_file(final_out) as enc_file,
-            ):
-                enc_file.write(file_id.encode("ascii"))
-                original_hash = encrypt_stream(source_file, enc_file, dek)
-        except FileExistsError as e:
-            logger.error("FILE_EXISTS: Destino cifrado já existe: %s", final_out)
+            with open(absolute_path, "rb") as source_file:
+                original_hash = encrypt_stream(source_file, enc_buffer, dek)
+            self._silo_put(storage_key, enc_buffer.getvalue())
+        except S3Error as e:
+            logger.error("SILO_UPLOAD_FAIL: Falha ao enviar objeto para o SILO: %s", e)
             self._audit_encrypt_fail(
-                session, file_path, target, "arquivo cifrado de destino já existe"
+                session, file_path, target, f"falha no storage remoto: {e.code}"
             )
-            raise FileAlreadyExistsError(
-                f"Já existe um arquivo cifrado em '{final_out}'. "
-                "Renomeie o arquivo de origem ou informe outro destino com -o."
+            raise FilePermissionError(
+                f"Falha ao gravar o arquivo cifrado no armazenamento seguro: {e}"
             ) from e
         except OSError as e:
-            logger.error("ERRO_OS: Falha ao gravar o arquivo cifrado: %s", e)
+            logger.error("ERRO_OS: Falha ao ler arquivo fonte: %s", e)
             self._audit_encrypt_fail(
                 session, file_path, target, "falha de permissão ao ler/escrever"
             )
-            raise FilePermissionError(
-                f"Sem permissão ao gravar o arquivo cifrado: {e}"
-            ) from e
+            raise FilePermissionError(f"Sem permissão ao ler o arquivo: {e}") from e
 
         try:
             with self._db() as db:
@@ -571,21 +616,18 @@ class FileCryptoService:
                         owner_id=target_user.user_id,
                         original_name=os.path.basename(absolute_path),
                         sha256_hash=original_hash,
-                        encrypted_path=final_out,
+                        encrypted_path=storage_key,
                     )
                 )
                 db.add_all(permissions)
                 db.commit()
         except Exception:
-            # Sem metadados o .enc seria um artefato órfão sem controle de acesso.
-            with contextlib.suppress(OSError):
-                os.remove(final_out)
+            # Rollback no SILO se a transação do PostgreSQL falhar
+            with contextlib.suppress(Exception):
+                self._silo_delete(storage_key)
             raise
 
-        details = {"target": target, "output": final_out}
-        # A cifragem já está concluída e registrada: se o original não puder
-        # ser apagado (ex.: aberto em outro programa), o sucesso é mantido e o
-        # texto claro remanescente é sinalizado em vez de virar uma falha.
+        details = {"target": target, "storage_key": storage_key, "file_id": file_id}
         try:
             _secure_delete(absolute_path)
         except OSError as e:
@@ -597,8 +639,9 @@ class FileCryptoService:
                 e,
             )
         logger.info(
-            "FILE_ENCRYPTED: '%s' encriptado para '%s' por '%s'.",
+            "FILE_ENCRYPTED: '%s' encriptado e enviado ao SILO ('%s') para '%s' por '%s'.",
             file_path,
+            storage_key,
             target,
             session.username,
         )
@@ -606,10 +649,10 @@ class FileCryptoService:
             AuditAction.FILE_ENCRYPT,
             user_id=session.user_id,
             username=session.username,
-            resource_id=file_path,
+            resource_id=storage_key,
             details=details,
         )
-        return final_out
+        return storage_key
 
     def _is_protected_file(self, absolute_path: str) -> bool:
         """Chave privada de qualquer workspace ou arquivos de chave/ponta da auditoria."""
@@ -662,19 +705,17 @@ class FileCryptoService:
         self, session: Session, encrypted_path: str, output_path: str | None
     ) -> str:
         action = AuditAction.FILE_DECRYPT
-        file_id = self._read_file_id(session, encrypted_path, action)
+        file_id = self._resolve_file_id(session, encrypted_path, action)
         access = self._load_access(session, file_id, encrypted_path, action)
         dek = self._unwrapped_dek(
             session,
             access.wrapped_dek,
             access.wrap_alg,
-            encrypted_path,
+            access.storage_key,
             action,
             "DEK do registro inválida para este usuário",
         )
 
-        # Confere o destino antes de decifrar (falha rápida); a publicação no
-        # final é atômica e também recusa um destino criado nesse intervalo.
         try:
             if output_path:
                 final_out = abs_path(output_path)
@@ -682,8 +723,7 @@ class FileCryptoService:
             else:
                 workspace = self._get_user_workspace(session.username)
                 final_out = os.path.join(workspace, access.original_name)
-            # Texto claro não validado deixado por uma decifragem interrompida
-            # (queda do processo) não fica esquecido em disco.
+
             for orphan in _stale_temps(
                 os.path.dirname(final_out), "plain", STALE_PLAINTEXT_SECONDS
             ):
@@ -700,17 +740,13 @@ class FileCryptoService:
         except OSError as e:
             return self._decrypt_write_failed(session, encrypted_path, e)
 
-        # Em caso de falha de validação, o temporário já é descartado pelo
-        # próprio `_temp_file`; nada fica com o nome de destino.
         tmp_path = None
         try:
             with _temp_file(os.path.dirname(final_out), kind="plain") as (
                 tmp_file,
                 tmp_path,
             ):
-                self._stream_validated(
-                    session, file_id, access, dek, encrypted_path, action, tmp_file
-                )
+                self._stream_validated(session, access, dek, action, tmp_file)
             _publish_new(tmp_path, final_out)
             tmp_path = None
         except FileExistsError as e:
@@ -723,17 +759,15 @@ class FileCryptoService:
                 _discard(tmp_path)
             return self._decrypt_write_failed(session, encrypted_path, e)
 
-        details = {"output": final_out}
-        # O texto claro já foi entregue: falhar ao consumir o .enc não desfaz
-        # o sucesso, apenas deixa a cópia cifrada no lugar.
+        details = {"output": final_out, "file_id": file_id}
         try:
-            os.remove(abs_path(encrypted_path))
-        except OSError as e:
+            self._silo_delete(access.storage_key)
+        except S3Error as e:
             details["enc_removed"] = False
             logger.warning(
-                "ENC_NOT_REMOVED: '%s' foi descriptografado, mas o arquivo cifrado "
+                "ENC_NOT_REMOVED: '%s' foi descriptografado, mas o objeto no SILO "
                 "não pôde ser apagado (%s).",
-                encrypted_path,
+                access.storage_key,
                 e,
             )
         logger.info(
@@ -793,18 +827,18 @@ class FileCryptoService:
 
     def _verify_once(self, session: Session, encrypted_path: str) -> VerifyResult:
         action = AuditAction.FILE_VERIFY
-        file_id = self._read_file_id(session, encrypted_path, action)
+        file_id = self._resolve_file_id(session, encrypted_path, action)
         access = self._load_access(session, file_id, encrypted_path, action)
         dek = self._unwrapped_dek(
             session,
             access.wrapped_dek,
             access.wrap_alg,
-            encrypted_path,
+            access.storage_key,
             action,
             "DEK do registro inválida para este usuário",
         )
         self._stream_validated(
-            session, file_id, access, dek, encrypted_path, action, None
+            session, access, dek, action, None
         )
 
         logger.info(
@@ -822,7 +856,7 @@ class FileCryptoService:
         return VerifyResult(
             file_id=file_id,
             original_name=access.original_name,
-            encrypted_path=encrypted_path,
+            encrypted_path=access.storage_key,
             sha256_hash=access.sha256_hash,
         )
 
@@ -844,7 +878,7 @@ class FileCryptoService:
         content_path = str(content_path)
         action = AuditAction.FILE_MODIFY
         self.sessions.validate(session)
-        file_id = self._read_file_id(session, encrypted_path, action)
+        file_id = self._resolve_file_id(session, encrypted_path, action)
         access = self._load_access(
             session, file_id, encrypted_path, action, require_modify=True
         )
@@ -852,7 +886,7 @@ class FileCryptoService:
             session,
             access.wrapped_dek,
             access.wrap_alg,
-            encrypted_path,
+            access.storage_key,
             action,
             "DEK do registro inválida para este usuário",
         )
@@ -868,7 +902,7 @@ class FileCryptoService:
             self._audit_fail(
                 session,
                 action,
-                encrypted_path,
+                access.storage_key,
                 "arquivo de conteúdo ausente ou ilegível",
             )
             raise CryptoFileNotFoundError(
@@ -880,72 +914,55 @@ class FileCryptoService:
         # detectada e reportada, não sobreposta (04.3).
         try:
             self._stream_validated(
-                session, file_id, access, dek, encrypted_path, action, None
+                session, access, dek, action, None
             )
         except _ConcurrentChange:
-            raise self._conflict(session, encrypted_path, action) from None
+            raise self._conflict(session, access.storage_key, action) from None
 
-        enc_abs = abs_path(encrypted_path)
+        enc_buffer = io.BytesIO()
+        enc_buffer.write(file_id.encode("ascii"))
         try:
-            with (
-                open(content_abs, "rb") as source_file,
-                _temp_file(os.path.dirname(enc_abs)) as (tmp_file, tmp_path),
-            ):
-                tmp_file.write(file_id.encode("ascii"))
-                new_hash = encrypt_stream(source_file, tmp_file, dek)
+            with open(content_abs, "rb") as source_file:
+                new_hash = encrypt_stream(source_file, enc_buffer, dek)
         except OSError as e:
-            logger.error("ERRO_OS: Falha ao gravar o arquivo cifrado modificado: %s", e)
+            logger.error("ERRO_OS: Falha ao ler novo conteúdo: %s", e)
             self._audit_fail(
-                session, action, encrypted_path, "falha ao gravar o arquivo cifrado"
+                session, action, access.storage_key, "falha ao ler arquivo de conteúdo"
+            )
+            raise FilePermissionError(f"Sem permissão ao ler o arquivo: {e}") from e
+
+        if not self._bump_version(file_id, access.version, sha256_hash=new_hash):
+            raise self._conflict(session, access.storage_key, action)
+
+        try:
+            self._silo_put(access.storage_key, enc_buffer.getvalue())
+        except S3Error as e:
+            self._bump_version(
+                file_id, access.version + 1, sha256_hash=access.sha256_hash
+            )
+            logger.error("SILO_UPDATE_FAIL: Falha ao atualizar objeto no SILO: %s", e)
+            self._audit_fail(
+                session, action, access.storage_key, "falha ao gravar no SILO"
             )
             raise FilePermissionError(
-                f"Sem permissão ao gravar o arquivo cifrado: {e}"
+                f"Não foi possível atualizar o arquivo cifrado no SILO: {e}"
             ) from e
 
-        # Substituição atômica e com controle de concorrência: o novo hash é
-        # gravado com compare-and-swap da versão e só então o temporário
-        # assume o lugar do .enc. Falha em qualquer etapa deixa .enc e hash
-        # coerentes, sem gerar um falso INTEGRITY_VIOLATION depois.
-        try:
-            if not self._bump_version(file_id, access.version, sha256_hash=new_hash):
-                raise self._conflict(session, encrypted_path, action)
-            try:
-                os.replace(tmp_path, enc_abs)
-            except OSError as e:
-                if not _installed_by_recovery(tmp_path, e):
-                    # O .enc antigo segue no lugar: o hash volta a corresponder a ele.
-                    self._bump_version(
-                        file_id, access.version + 1, sha256_hash=access.sha256_hash
-                    )
-                    logger.error(
-                        "ERRO_OS: Falha ao substituir o arquivo cifrado: %s", e
-                    )
-                    self._audit_fail(
-                        session,
-                        action,
-                        encrypted_path,
-                        "falha ao gravar o arquivo cifrado",
-                    )
-                    raise FilePermissionError(
-                        f"Não foi possível substituir o arquivo cifrado (está em uso?): {e}"
-                    ) from e
-            self._finalize_version(file_id, access.version + 1)
-        finally:
-            _discard(tmp_path)
+        self._finalize_version(file_id, access.version + 1)
 
         logger.info(
             "FILE_MODIFIED: '%s' substituído por '%s'.",
-            encrypted_path,
+            access.storage_key,
             session.username,
         )
         self.audit.record(
             AuditAction.FILE_MODIFY,
             user_id=session.user_id,
             username=session.username,
-            resource_id=encrypted_path,
+            resource_id=access.storage_key,
             details={"content": content_path},
         )
-        return enc_abs
+        return access.storage_key
 
     def _bump_version(self, file_id: str, expected_version: int, **values) -> bool:
         """Compare-and-swap: incrementa a versão (e grava `values`) apenas se
@@ -1016,54 +1033,11 @@ class FileCryptoService:
         )
         return entries
 
-    def _read_file_id(
-        self, session: Session, encrypted_path: str, action: AuditAction
-    ) -> str:
-        """Lê apenas o cabeçalho do .enc e devolve o file_id; o conteúdo é
-        processado em blocos depois. Falhas são auditadas com `action`."""
-        try:
-            with open(abs_path(encrypted_path), "rb") as enc_file:
-                header = enc_file.read(ENC_HEADER_SIZE)
-        except FileNotFoundError as e:
-            logger.error("FILE_NOT_FOUND: Arquivo encriptado ausente: %s", e)
-            self._audit_fail(
-                session, action, encrypted_path, "arquivo .enc inexistente"
-            )
-            raise CryptoFileNotFoundError(
-                f"Arquivo encriptado '{encrypted_path}' não encontrado."
-            ) from e
-        except OSError as e:
-            logger.error("ERRO_OS: Falha de permissão ao ler arquivo encriptado: %s", e)
-            self._audit_fail(
-                session, action, encrypted_path, "falha de permissão ao ler arquivo"
-            )
-            raise FilePermissionError(
-                f"Sem permissão para ler o arquivo encriptado: {e}"
-            ) from e
-
-        if len(header) < ENC_HEADER_SIZE:
-            self._audit_fail(
-                session, action, encrypted_path, "arquivo .enc truncado ou inválido"
-            )
-            raise InvalidKeyError(
-                "O arquivo .enc está truncado ou tem formato inválido."
-            )
-
-        try:
-            return str(uuid.UUID(header[:FILE_ID_SIZE].decode("ascii")))
-        except (ValueError, UnicodeDecodeError) as e:
-            self._audit_fail(
-                session, action, encrypted_path, "formato .enc não reconhecido"
-            )
-            raise InvalidKeyError(
-                "Formato de arquivo .enc não reconhecido (cifrado por uma versão anterior do sistema)."
-            ) from e
-
     def _load_access(
         self,
         session: Session,
         file_id: str,
-        encrypted_path: str,
+        identifier: str,
         action: AuditAction,
         require_modify: bool = False,
     ) -> _Access:
@@ -1072,7 +1046,7 @@ class FileCryptoService:
             file_row = db.get(File, file_id)
             if file_row is None:
                 self._audit_fail(
-                    session, action, encrypted_path, "arquivo sem metadados registrados"
+                    session, action, identifier, "arquivo sem metadados registrados"
                 )
                 raise IntegrityError(
                     "O arquivo não possui metadados de integridade no sistema."
@@ -1088,7 +1062,7 @@ class FileCryptoService:
                 self._audit_fail(
                     session,
                     action,
-                    encrypted_path,
+                    identifier,
                     "usuário sem permissão sobre o arquivo",
                 )
                 raise FilePermissionError(
@@ -1098,7 +1072,7 @@ class FileCryptoService:
                 self._audit_fail(
                     session,
                     action,
-                    encrypted_path,
+                    identifier,
                     "usuário sem permissão de modificação sobre o arquivo",
                 )
                 raise FilePermissionError(
@@ -1106,6 +1080,8 @@ class FileCryptoService:
                 )
 
             return _Access(
+                file_id=file_row.file_id,
+                storage_key=file_row.encrypted_path,
                 original_name=file_row.original_name,
                 sha256_hash=file_row.sha256_hash,
                 version=file_row.version,
@@ -1117,46 +1093,65 @@ class FileCryptoService:
     def _stream_validated(
         self,
         session: Session,
-        file_id: str,
         access: _Access,
         dek: bytes,
-        encrypted_path: str,
         action: AuditAction,
         dst: BinaryIO | None,
     ) -> None:
-        """Decifra o .enc em blocos para `dst` (ou só confere, com None),
-        validando a tag AES-GCM e o hash SHA-256 registrado (04.3)."""
+        """Baixa o objeto do SILO, valida cabeçalho, tag AES-GCM e SHA-256."""
         try:
-            with open(abs_path(encrypted_path), "rb") as enc_file:
-                enc_file.seek(FILE_ID_SIZE)
-                try:
-                    digest = decrypt_stream(enc_file, dst, dek)
-                except ValueError:
-                    failed = "tag AES-GCM inválida: arquivo adulterado ou destinado a outro usuário"
-                else:
-                    failed = None
-        except OSError as e:
-            logger.error("ERRO_OS: Falha ao processar o arquivo encriptado: %s", e)
+            raw_enc = self._silo_get(access.storage_key)
+        except S3Error as e:
+            if e.code == "NoSuchKey":
+                self._audit_fail(
+                    session, action, access.storage_key, "objeto ausente no SILO"
+                )
+                raise CryptoFileNotFoundError(
+                    f"Objeto cifrado '{access.storage_key}' não encontrado no armazenamento."
+                ) from e
             self._audit_fail(
-                session, action, encrypted_path, "falha de permissão ao ler arquivo"
+                session, action, access.storage_key, f"erro S3 ao ler: {e.code}"
             )
             raise FilePermissionError(
-                f"Falha ao processar o arquivo encriptado: {e}"
+                f"Falha ao recuperar o arquivo encriptado do SILO: {e}"
             ) from e
+
+        if len(raw_enc) < ENC_HEADER_SIZE:
+            self._audit_fail(
+                session, action, access.storage_key, "objeto .enc truncado no SILO"
+            )
+            raise InvalidKeyError(
+                "O arquivo cifrado está truncado ou tem formato inválido."
+            )
+
+        header_id = raw_enc[:FILE_ID_SIZE].decode("ascii", errors="replace")
+        if header_id != access.file_id:
+            self._integrity_violation(
+                session,
+                access.storage_key,
+                "file_id embutido no objeto diverge do registro no banco",
+                action,
+            )
+
+        enc_stream = io.BytesIO(raw_enc[FILE_ID_SIZE:])
+        try:
+            digest = decrypt_stream(enc_stream, dst, dek)
+            failed = None
+        except ValueError:
+            digest = None
+            failed = "tag AES-GCM inválida: arquivo adulterado ou destinado a outro usuário"
 
         if failed is None and digest != access.sha256_hash:
             failed = "hash SHA-256 do conteúdo diverge do hash original registrado"
+
         if failed is not None:
             self._on_integrity_failure(
                 session,
-                file_id,
+                access.file_id,
                 access.version,
-                encrypted_path,
+                access.storage_key,
                 action,
                 failed,
-                recover=lambda: self._recover_interrupted_write(
-                    session, file_id, access.sha256_hash, dek, encrypted_path
-                ),
             )
 
     def _on_integrity_failure(
@@ -1215,35 +1210,6 @@ class FileCryptoService:
                 continue
             self._record_recovery(
                 session, encrypted_path, candidate, "gravação do arquivo cifrado"
-            )
-            return True
-        return False
-
-    def _recover_private_key(self, session: Session, encrypted_path: str) -> bool:
-        """Conclui um `genkeys --force` interrompido entre o commit e a troca.
-
-        A chave privada nova ficou num temporário do workspace e a pública
-        correspondente já está no banco. Só é instalada uma chave que decifre
-        com a KEK da sessão e cuja pública seja a registrada.
-        """
-        with self._db() as db:
-            registered = db.scalar(
-                select(User.public_key).where(User.username == session.username)
-            )
-        if not registered:
-            return False
-        workspace = self._get_user_workspace(session.username)
-        for candidate in _stale_temps(workspace, "key", RECOVERY_MIN_AGE_SECONDS):
-            try:
-                with open(candidate, "rb") as tmp_file:
-                    priv = decrypt_with_kek(tmp_file.read(), session.kek)
-                if public_key_of(priv).decode("utf-8") != registered:
-                    continue
-                os.replace(candidate, os.path.join(workspace, PRIVATE_KEY_NAME))
-            except (OSError, ValueError):
-                continue
-            self._record_recovery(
-                session, encrypted_path, candidate, "troca do par de chaves"
             )
             return True
         return False
@@ -1328,6 +1294,36 @@ class FileCryptoService:
             raise InvalidKeyError(
                 "A DEK registrada para você neste arquivo é inválida ou foi adulterada."
             ) from e
+
+    def _recover_private_key(self, session: Session, encrypted_path: str) -> bool:
+        with self._db() as db:
+            registered = db.scalar(
+                select(User.public_key).where(User.username == session.username)
+            )
+        if not registered:
+            return False
+        workspace = self._get_user_workspace(session.username)
+        for candidate in _stale_temps(workspace, "key", RECOVERY_MIN_AGE_SECONDS):
+            try:
+                with open(candidate, "rb") as tmp_file:
+                    priv = decrypt_with_kek(tmp_file.read(), session.kek)
+                if public_key_of(priv).decode("utf-8") != registered:
+                    continue
+                os.replace(candidate, os.path.join(workspace, PRIVATE_KEY_NAME))
+            except (OSError, ValueError):
+                continue
+            self.audit.record(
+                AuditAction.RECOVERY,
+                user_id=session.user_id,
+                username=session.username,
+                resource_id=encrypted_path,
+                details={
+                    "recovered": "troca do par de chaves",
+                    "from": os.path.basename(candidate),
+                },
+            )
+            return True
+        return False
 
     def _load_private_key(
         self,
@@ -1467,7 +1463,7 @@ class FileCryptoService:
                 f"O usuário '{target_username}' ainda não gerou chaves no sistema."
             )
 
-        file_id = self._read_file_id(session, encrypted_path, action)
+        file_id = self._resolve_file_id(session, encrypted_path, action)
 
         with self._db() as db:
             file_row = db.get(File, file_id)
@@ -1498,6 +1494,7 @@ class FileCryptoService:
                 raise FilePermissionError(
                     "Somente usuários com permissão de modificação podem compartilhar este arquivo."
                 )
+            storage_key = file_row.encrypted_path
             version = file_row.version
             wrap_alg = granter.wrap_alg
             wrapped_dek = granter.wrapped_dek
@@ -1506,7 +1503,7 @@ class FileCryptoService:
             session,
             wrapped_dek,
             wrap_alg,
-            encrypted_path,
+            storage_key,
             action,
             "chave do concedente não confere",
         )
@@ -1521,7 +1518,7 @@ class FileCryptoService:
             )
             self._audit_share_fail(
                 session,
-                encrypted_path,
+                storage_key,
                 target_username,
                 "chave pública do alvo inválida",
             )
@@ -1537,7 +1534,7 @@ class FileCryptoService:
             )
             if bumped.rowcount != 1:
                 db.rollback()
-                raise self._conflict(session, encrypted_path, action)
+                raise self._conflict(session, storage_key, action)
             existing = db.scalar(
                 select(FilePermission).where(
                     FilePermission.file_id == file_id,
@@ -1575,7 +1572,7 @@ class FileCryptoService:
             resource_id=encrypted_path,
             details={"target": target_username, "permission": permission.value},
         )
-        return encrypted_path
+        return storage_key
 
     def revoke_share(
         self, session: Session, encrypted_path: str, target_username: str
@@ -1592,7 +1589,7 @@ class FileCryptoService:
         """
         self.sessions.validate(session)
         action = AuditAction.FILE_REVOKE
-        file_id = self._read_file_id(session, encrypted_path, action)
+        file_id = self._resolve_file_id(session, encrypted_path, action)
 
         with self._db() as db:
             file_row = db.get(File, file_id)
@@ -1606,10 +1603,11 @@ class FileCryptoService:
                 raise IntegrityError(
                     "O arquivo não possui metadados de integridade no sistema."
                 )
+            storage_key = file_row.encrypted_path
             if file_row.owner_id != session.user_id:
                 self._audit_revoke_fail(
                     session,
-                    encrypted_path,
+                    storage_key,
                     target_username,
                     "revogação restrita ao dono do arquivo",
                 )
@@ -1630,7 +1628,7 @@ class FileCryptoService:
             if target_user.user_id == file_row.owner_id:
                 self._audit_revoke_fail(
                     session,
-                    encrypted_path,
+                    storage_key,
                     target_username,
                     "o dono não pode revogar o próprio acesso",
                 )
@@ -1646,7 +1644,7 @@ class FileCryptoService:
             if not any(grant.user_id == target_user.user_id for grant, _ in grants):
                 self._audit_revoke_fail(
                     session,
-                    encrypted_path,
+                    storage_key,
                     target_username,
                     "usuário sem acesso concedido ao arquivo",
                 )
@@ -1683,130 +1681,96 @@ class FileCryptoService:
             session,
             own_wrapped_dek,
             own_wrap_alg,
-            encrypted_path,
+            storage_key,
             action,
             "chave do dono não confere",
         )
         new_dek = generate_dek()
         rewrapped = self._rewrap_for(
-            session, new_dek, remaining, encrypted_path, target_username
+            session, new_dek, remaining, storage_key, target_username
         )
 
-        enc_abs = abs_path(encrypted_path)
+        try:
+            raw_enc = self._silo_get(storage_key)
+        except S3Error as e:
+            self._audit_revoke_fail(
+                session, storage_key, target_username, "erro ao ler objeto do SILO"
+            )
+            raise FilePermissionError(f"Erro ao ler objeto no SILO: {e}") from e
+
+        enc_stream = io.BytesIO(raw_enc[FILE_ID_SIZE:])
+        reenc_buffer = io.BytesIO()
+        reenc_buffer.write(file_id.encode("ascii"))
         failed = None
         try:
-            with (
-                open(enc_abs, "rb") as enc_file,
-                _temp_file(os.path.dirname(enc_abs)) as (tmp_file, tmp_path),
-            ):
-                enc_file.seek(FILE_ID_SIZE)
-                tmp_file.write(file_id.encode("ascii"))
-                try:
-                    digest = reencrypt_stream(enc_file, tmp_file, old_dek, new_dek)
-                except ValueError:
-                    failed = "tag AES-GCM inválida: arquivo adulterado ou destinado a outro usuário"
-                else:
-                    if digest != sha256_hash:
-                        failed = "hash SHA-256 do conteúdo diverge do hash original registrado"
-                if failed is not None:
-                    raise _ValidationFailed()  # descarta o temporário
-        except _ValidationFailed:
-            pass
-        except OSError as e:
-            logger.error("ERRO_OS: Falha ao re-cifrar o arquivo na revogação: %s", e)
-            self._audit_revoke_fail(
-                session,
-                encrypted_path,
-                target_username,
-                "falha ao gravar o arquivo cifrado",
-            )
-            raise FilePermissionError(
-                f"Sem permissão ao gravar o arquivo cifrado: {e}"
-            ) from e
+            digest = reencrypt_stream(enc_stream, reenc_buffer, old_dek, new_dek)
+            if digest != sha256_hash:
+                failed = "hash SHA-256 do conteúdo diverge do hash original registrado"
+        except ValueError:
+            failed = "tag AES-GCM inválida: arquivo adulterado ou destinado a outro usuário"
 
         if failed is not None:
-            # Fora dos `with`: com o .enc fechado a recuperação consegue trocá-lo
-            # (o Windows não substitui arquivos abertos). Recuperada uma gravação
-            # interrompida, a revogação é recusada como conflito e pode ser
-            # repetida em seguida.
             try:
                 self._on_integrity_failure(
-                    session,
-                    file_id,
-                    version,
-                    encrypted_path,
-                    action,
-                    failed,
-                    recover=lambda: self._recover_interrupted_write(
-                        session, file_id, sha256_hash, old_dek, encrypted_path
-                    ),
+                    session, file_id, version, storage_key, action, failed
                 )
             except _ConcurrentChange:
-                raise self._conflict(session, encrypted_path, action) from None
+                raise self._conflict(session, storage_key, action) from None
+
+        with self._db() as db:
+            bumped = db.execute(
+                update(File)
+                .where(File.file_id == file_id, File.version == version)
+                .values(version=File.version + 1)
+            )
+            if bumped.rowcount != 1:
+                db.rollback()
+                raise self._conflict(session, storage_key, action)
+            db.execute(
+                delete(FilePermission).where(
+                    FilePermission.file_id == file_id,
+                    FilePermission.user_id == target_user.user_id,
+                )
+            )
+            for user_id, wrap_alg, wrapped_dek in rewrapped:
+                db.execute(
+                    update(FilePermission)
+                    .where(
+                        FilePermission.file_id == file_id,
+                        FilePermission.user_id == user_id,
+                    )
+                    .values(wrap_alg=wrap_alg, wrapped_dek=wrapped_dek)
+                )
+            db.commit()
 
         try:
-            with self._db() as db:
-                bumped = db.execute(
-                    update(File)
-                    .where(File.file_id == file_id, File.version == version)
-                    .values(version=File.version + 1)
-                )
-                if bumped.rowcount != 1:
-                    db.rollback()
-                    raise self._conflict(session, encrypted_path, action)
-                db.execute(
-                    delete(FilePermission).where(
-                        FilePermission.file_id == file_id,
-                        FilePermission.user_id == target_user.user_id,
-                    )
-                )
-                for user_id, wrap_alg, wrapped_dek in rewrapped:
-                    db.execute(
-                        update(FilePermission)
-                        .where(
-                            FilePermission.file_id == file_id,
-                            FilePermission.user_id == user_id,
-                        )
-                        .values(wrap_alg=wrap_alg, wrapped_dek=wrapped_dek)
-                    )
-                db.commit()
-            try:
-                os.replace(tmp_path, enc_abs)
-            except OSError as e:
-                if not _installed_by_recovery(tmp_path, e):
-                    # O .enc antigo (DEK antiga) segue no lugar: desfaz a revogação.
-                    self._restore_grants(file_id, snapshot)
-                    logger.error(
-                        "ERRO_OS: Falha ao substituir o arquivo cifrado: %s", e
-                    )
-                    self._audit_revoke_fail(
-                        session,
-                        encrypted_path,
-                        target_username,
-                        "falha ao gravar o arquivo cifrado",
-                    )
-                    raise FilePermissionError(
-                        f"Não foi possível substituir o arquivo cifrado (está em uso?): {e}. "
-                        "A revogação foi desfeita."
-                    ) from e
-            self._finalize_version(file_id, version + 1)
-        finally:
-            _discard(tmp_path)
+            self._silo_put(storage_key, reenc_buffer.getvalue())
+        except S3Error as e:
+            self._restore_grants(file_id, snapshot)
+            logger.error("SILO_REENCRYPT_FAIL: Falha ao gravar objeto rotacionado: %s", e)
+            self._audit_revoke_fail(
+                session, storage_key, target_username, "falha ao gravar no SILO"
+            )
+            raise FilePermissionError(
+                f"Não foi possível substituir o arquivo cifrado no SILO: {e}. A revogação foi desfeita."
+            ) from e
+
+        self._finalize_version(file_id, version + 1)
 
         logger.info(
             "FILE_REVOKED: acesso de '%s' a '%s' revogado por '%s' (DEK trocada).",
             target_username,
-            encrypted_path,
+            storage_key,
             session.username,
         )
         self.audit.record(
             AuditAction.FILE_REVOKE,
             user_id=session.user_id,
             username=session.username,
-            resource_id=encrypted_path,
+            resource_id=storage_key,
             details={"target": target_username, "dek_rotated": True},
         )
-        return encrypted_path
+        return storage_key
 
     def _rewrap_for(
         self,

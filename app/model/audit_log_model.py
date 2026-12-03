@@ -33,6 +33,7 @@ class AuditAction(StrEnum):
     ALERT_TEST = "ALERT_TEST"
     # Conclusão de uma gravação interrompida (queda do processo).
     RECOVERY = "RECOVERY"
+    PASSWORD_CHANGE = "PASSWORD_CHANGE"
 
 
 class AuditStatus(StrEnum):

@@ -9,7 +9,9 @@ from rich.panel import Panel
 from rich.table import Table
 
 from app.cli.iam_commands import _logged_in, _service
-from app.model.audit_log_model import AuditAction, AuditLog
+from app.core import notifier
+from app.core.config import settings
+from app.model.audit_log_model import AuditAction, AuditLog, AuditStatus
 from app.service.audit_service import AUDIT_TRUNCATED
 from app.utils.prompt_helper import (
     questionary_optional_validator,
@@ -132,6 +134,36 @@ def _status(event: AuditLog) -> str:
     return "[red]FAIL[/red]"
 
 
+def cmd_alert_test(args: argparse.Namespace) -> None:
+    """Envia um e-mail de teste ao técnico para validar a configuração SMTP."""
+    service = _service()
+    with _logged_in(service, args.as_user) as session:
+        active = service.require_admin(session, action=AuditAction.ALERT_TEST)
+        recipients = settings.ALERT_EMAIL_TO or "-"
+        try:
+            notifier.send_test_email(requested_by=active.username)
+        except (RuntimeError, OSError) as err:
+            # smtplib.SMTPException e falhas de rede são subclasses de OSError.
+            service.audit.record(
+                AuditAction.ALERT_TEST,
+                user_id=active.user_id,
+                username=active.username,
+                status=AuditStatus.FAIL,
+                details={"reason": f"{type(err).__name__}: {err}"},
+            )
+            console.print(
+                f"[red]Falha ao enviar o e-mail de teste:[/red] {escape(str(err))}"
+            )
+            raise SystemExit(1) from err
+        service.audit.record(
+            AuditAction.ALERT_TEST,
+            user_id=active.user_id,
+            username=active.username,
+            resource_id=recipients,
+        )
+    console.print(f"[green]E-mail de teste enviado para {escape(recipients)}.[/green]")
+
+
 def prompt_audit_commands() -> None:
     """Exibe o menu interativo de Auditoria e Logs."""
     str_val = questionary_validator(validate_str)
@@ -144,12 +176,25 @@ def prompt_audit_commands() -> None:
                 "audit-report | Exibe ou exporta o relatório de logs (ADMIN)",
                 value="audit-report",
             ),
+            questionary.Choice(
+                "alert-test   | Envia um e-mail de teste ao técnico (ADMIN)",
+                value="alert-test",
+            ),
             questionary.Separator(),
             questionary.Choice("<-- Voltar", value=None),
         ],
     ).ask()
 
     if action is None:
+        return
+
+    if action == "alert-test":
+        as_user = questionary.text(
+            "Username do ADMIN operador:", validate=str_val
+        ).ask()
+        if as_user is None:
+            return
+        cmd_alert_test(argparse.Namespace(as_user=validate_str(as_user)))
         return
 
     if action == "audit-report":
@@ -259,3 +304,17 @@ def register_audit_commands(subparsers) -> None:
         help="Gravar a exportação no arquivo indicado (requer --export).",
     )
     p.set_defaults(func=cmd_audit_report)
+
+    t = subparsers.add_parser(
+        "alert-test",
+        help="Envia um e-mail de teste ao técnico responsável (apenas ADMIN).",
+    )
+    t.add_argument(
+        "--as",
+        dest="as_user",
+        type=validate_str,
+        required=True,
+        metavar="ADMIN",
+        help="Username do ADMIN que executa a operação.",
+    )
+    t.set_defaults(func=cmd_alert_test)

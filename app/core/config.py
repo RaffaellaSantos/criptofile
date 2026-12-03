@@ -23,6 +23,20 @@ class Settings(BaseSettings):
     # que o resultado não dependa da pasta de onde o comando é executado;
     # padrão: a raiz do projeto. No Docker aponta para um volume persistente.
     CRIPTOFILE_HOME: str | None = None
+    # Notificação por e-mail ao técnico responsável (eventos de segurança e
+    # erros inesperados). Desativada enquanto SMTP_HOST ou ALERT_EMAIL_TO
+    # estiverem vazios. ALERT_EMAIL_TO aceita vários endereços separados por vírgula.
+    ALERT_EMAIL_TO: str | None = None
+    ALERT_EMAIL_FROM: str | None = None
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = 587
+    SMTP_USER: str | None = None
+    SMTP_PASSWORD: str | None = None
+    # STARTTLS na porta 587; SMTP_SSL=true para TLS direto (porta 465).
+    SMTP_STARTTLS: bool = True
+    SMTP_SSL: bool = False
+    # Janela (s) em que o mesmo tipo de alerta não é reenviado; 0 desativa.
+    ALERT_COOLDOWN_SECONDS: int = 300
     # .env da raiz do projeto, independentemente da pasta atual.
     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env")
 

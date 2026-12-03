@@ -18,6 +18,7 @@ from app.cli.file_cryptography_commands import (
     register_file_cryptography_commands,
 )
 from app.cli.iam_commands import prompt_iam_commands, register_iam_commands
+from app.core.notifier import alert, flush_alerts
 from app.exceptions.audit_exceptions import AuditError
 from app.exceptions.file_cryptography_exceptions import FileCryptofileError
 from app.exceptions.iam_exceptions import IAMError
@@ -80,6 +81,7 @@ def build_parser():
               criptofile user-role --as admin -u alice -r ADMIN [dim]# Altera o papel de um usuário[/dim]
               criptofile user-list --as admin                   [dim]# Lista os usuários cadastrados[/dim]
               criptofile audit-report --as admin                [dim]# Relatório de logs (apenas ADMIN)[/dim]
+              criptofile alert-test --as admin                  [dim]# E-mail de teste ao técnico (apenas ADMIN)[/dim]
 
             [bold blue]Criptografia e Arquivos:[/bold blue]
               criptofile genkeys -u alice                       [dim]# Gera o par de chaves RSA na sua pasta[/dim]
@@ -218,6 +220,19 @@ def _execute_safely(action: Callable[[], None], exit_on_error: bool) -> None:
         logger.error(err)
         if exit_on_error:
             sys.exit(1)
+    except Exception:
+        # Erro não previsto: registrado com traceback no app.log e notificado
+        # ao técnico. No terminal, só a mensagem resumida (ver ColorFormatter).
+        logger.critical(
+            "UNEXPECTED_ERROR: erro não tratado durante a execução do comando.",
+            exc_info=True,
+            extra=alert("UNEXPECTED_ERROR"),
+        )
+        if exit_on_error:
+            sys.exit(1)
+    finally:
+        # No modo interativo o processo segue vivo: os alertas da ação saem já.
+        flush_alerts()
 
 
 def run() -> None:

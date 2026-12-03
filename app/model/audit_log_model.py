@@ -29,6 +29,8 @@ class AuditAction(StrEnum):
     SECURITY_ALERT = "SECURITY_ALERT"
     INTEGRITY_VIOLATION = "INTEGRITY_VIOLATION"
     AUDIT_REPORT = "AUDIT_REPORT"
+    # Envio de e-mail de teste ao técnico (apenas ADMIN).
+    ALERT_TEST = "ALERT_TEST"
     # Conclusão de uma gravação interrompida (queda do processo).
     RECOVERY = "RECOVERY"
 

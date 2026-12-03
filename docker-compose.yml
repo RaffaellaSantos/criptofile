@@ -24,7 +24,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ps_user}:${POSTGRES_PASSWORD:-strong!password}@db:5432/${POSTGRES_DB:-ps_db}
     entrypoint: ["uv", "run", "alembic"]
     command: ["upgrade", "head"]
     restart: "no"
@@ -40,14 +40,34 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ps_user}:${POSTGRES_PASSWORD:-strong!password}@db:5432/${POSTGRES_DB:-ps_db}
       AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
       # workspace/ (chaves privadas), .audit_key e app.log precisam sobreviver
       # entre execuções: cada `docker compose run --rm` cria um container novo.
       CRIPTOFILE_HOME: /data
+      # Notificação por e-mail ao técnico (desativada sem SMTP_HOST/ALERT_EMAIL_TO).
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      SMTP_SSL: ${SMTP_SSL:-false}
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
     volumes:
       - ./arquivos:/arquivos
       - criptofile_data:/data
+
+  # Servidor SMTP de testes (só com `--profile dev`): captura os e-mails de
+  # alerta sem enviá-los. Interface web em http://localhost:8025.
+  # Use SMTP_HOST=mailpit, SMTP_PORT=1025 e SMTP_STARTTLS=false no .env.
+  mailpit:
+    image: axllent/mailpit
+    profiles: ["dev"]
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
 
   dbgate:
     image: dbgate/dbgate:alpine

@@ -20,6 +20,11 @@ ADMIN_PW = "Admin12345"
 TEST_HMAC_KEY = bytes(range(32))
 
 
+def _alerts(caplog) -> set[str]:
+    """Códigos de alerta (notificação ao técnico) presentes nos logs capturados."""
+    return {r.alert for r in caplog.records if getattr(r, "alert", None)}
+
+
 @pytest.fixture
 def factory():
     engine = create_engine(
@@ -112,7 +117,7 @@ def test_verify_integrity_passes_on_untouched_log(audit, iam):
     assert audit.verify_integrity() == []
 
 
-def test_verify_integrity_detects_tampering(audit, factory):
+def test_verify_integrity_detects_tampering(audit, factory, caplog):
     audit.record(AuditAction.LOGIN, username="alice")
     audit.record(AuditAction.LOGOUT, username="alice")
 
@@ -124,6 +129,7 @@ def test_verify_integrity_detects_tampering(audit, factory):
 
     forged = audit.verify_integrity()
     assert len(forged) == 1 and forged != []
+    assert "AUDIT_TAMPER" in _alerts(caplog)
 
 
 def test_verify_integrity_detects_deletion_timestamp_change(audit, factory):
@@ -217,7 +223,7 @@ def test_chain_follows_insertion_not_timestamp(audit, factory):
     assert audit.verify_integrity() == []
 
 
-def test_deleting_a_middle_event_is_detected(audit, factory):
+def test_deleting_a_middle_event_is_detected(audit, factory, caplog):
     for name in ("a", "b", "c"):
         audit.record(AuditAction.LOGIN, username=name)
     with factory() as db:
@@ -226,6 +232,7 @@ def test_deleting_a_middle_event_is_detected(audit, factory):
         successor = db.scalar(select(AuditLog).where(AuditLog.username == "c")).event_id
 
     assert audit.verify_integrity() == [successor]
+    assert "AUDIT_GAP" in _alerts(caplog)
 
 
 def test_relinking_around_a_deleted_event_is_detected(audit, factory):
@@ -245,7 +252,7 @@ def test_relinking_around_a_deleted_event_is_detected(audit, factory):
     assert audit.verify_integrity() == [relinked]
 
 
-def test_deleting_the_newest_events_is_detected(audit, factory):
+def test_deleting_the_newest_events_is_detected(audit, factory, caplog):
     """A ponta não tem sucessor, mas está registrada fora do banco (.head)."""
     for name in ("a", "b", "c"):
         audit.record(AuditAction.LOGIN, username=name)
@@ -254,6 +261,7 @@ def test_deleting_the_newest_events_is_detected(audit, factory):
             db.delete(db.scalar(select(AuditLog).where(AuditLog.username == name)))
         db.commit()
     assert audit.verify_integrity() == [AUDIT_TRUNCATED]
+    assert "AUDIT_TRUNCATED" in _alerts(caplog)
 
 
 def test_truncation_alarm_survives_new_events(audit, factory):

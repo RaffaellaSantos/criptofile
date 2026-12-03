@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from app.core import security
+from app.core.notifier import alert
 from app.core.session import Session, SessionManager
 from app.exceptions.iam_exceptions import (
     AccountLockedError,
@@ -113,6 +114,7 @@ class IAMService:
                 user.username,
                 len(failures),
                 BRUTE_FORCE_WINDOW.total_seconds(),
+                extra=alert("LOGIN_BLOCKED"),
             )
             self.audit.record(
                 AuditAction.LOGIN,
@@ -197,6 +199,7 @@ class IAMService:
             user.username,
             len(failures),
             BRUTE_FORCE_WINDOW.total_seconds(),
+            extra=alert("SECURITY_ALERT"),
         )
         self.audit.record(
             AuditAction.SECURITY_ALERT,

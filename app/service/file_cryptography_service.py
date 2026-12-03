@@ -14,6 +14,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session as DBSession
 
 from app.core.config import data_dir
+from app.core.notifier import alert
 from app.core.session import Session, SessionManager
 from app.exceptions import (
     IntegrityError,
@@ -1321,6 +1322,7 @@ class FileCryptoService:
                 "DEK_FAIL: DEK não confere para '%s' em '%s'.",
                 session.username,
                 encrypted_path,
+                extra=alert("DEK_FAIL"),
             )
             self._audit_fail(session, action, encrypted_path, fail_reason)
             raise InvalidKeyError(
@@ -1354,6 +1356,7 @@ class FileCryptoService:
             logger.warning(
                 "KEK_FAIL: KEK inválida ou private.pem adulterado para '%s'.",
                 session.username,
+                extra=alert("KEK_FAIL"),
             )
             self._audit_fail(
                 session,
@@ -1390,6 +1393,7 @@ class FileCryptoService:
             encrypted_path,
             session.username,
             reason,
+            extra=alert("INTEGRITY_FAIL"),
         )
         self._audit_fail(
             session, action, encrypted_path, "integridade do arquivo não validada"

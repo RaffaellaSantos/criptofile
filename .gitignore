@@ -20,6 +20,9 @@ workspace/*
 .audit_key
 .audit_key.head
 .audit_head-*
+# Estado local da notificação por e-mail (janela anti-repetição)
+.alert_state.json
+.alert_state.tmp
 
 # IDE
 .idea/

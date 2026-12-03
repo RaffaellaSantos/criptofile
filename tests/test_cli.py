@@ -240,6 +240,8 @@ def test_brute_force_locks_account_via_cli(ready, caplog):
     assert run("login", "-u", "bob", passwords=[BOB_PW]) == 1
     assert "bloqueada" in caplog.text
     assert _last_event(factory, AuditAction.SECURITY_ALERT).username == "bob"
+    alerts = {r.alert for r in caplog.records if getattr(r, "alert", None)}
+    assert {"SECURITY_ALERT", "LOGIN_BLOCKED"} <= alerts
 
 
 def test_user_cannot_add_users(ready, caplog):
@@ -830,3 +832,78 @@ def test_report_explains_truncated_log(ready, capsys):
     out = capsys.readouterr().out
     assert "eventos mais recentes do log foram REMOVIDOS" in out
     assert "log-trun" not in out
+
+
+# Notificação ao técnico ----------------------------------------------------- #
+def test_unexpected_error_is_logged_as_alert_without_traceback(
+    ready, caplog, capsys, monkeypatch
+):
+    """Erro não previsto vira exit 1, alerta UNEXPECTED_ERROR e traceback só no log."""
+    run, _, _ = ready
+
+    def fail(self, session):
+        raise KeyError("bug interno")
+
+    monkeypatch.setattr(FileCryptoService, "list_files", fail)
+    assert run("file-list", "-u", "admin", passwords=[ADMIN_PW]) == 1
+    record = next(r for r in caplog.records if getattr(r, "alert", None))
+    assert record.alert == "UNEXPECTED_ERROR"
+    assert record.exc_info and record.exc_info[0] is KeyError
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.fixture
+def fake_smtp(monkeypatch):
+    from app.core import notifier
+
+    sent = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, message):
+            sent.append(message)
+
+    monkeypatch.setattr(notifier.smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp.exemplo.test")
+    monkeypatch.setattr(settings, "ALERT_EMAIL_TO", "tecnico@exemplo.test")
+    return sent
+
+
+def test_alert_test_sends_email_and_audits(ready, fake_smtp, capsys):
+    run, factory, _ = ready
+    assert run("alert-test", "--as", "admin", passwords=[ADMIN_PW]) == 0
+    assert len(fake_smtp) == 1
+    assert fake_smtp[0]["To"] == "tecnico@exemplo.test"
+    assert "tecnico@exemplo.test" in capsys.readouterr().out
+    event = _last_event(factory, AuditAction.ALERT_TEST)
+    assert event.status == AuditStatus.SUCCESS and event.username == "admin"
+
+
+def test_alert_test_requires_admin(ready, fake_smtp):
+    run, factory, _ = ready
+    assert run("alert-test", "--as", "bob", passwords=[BOB_PW]) == 1
+    assert fake_smtp == []
+    assert _last_event(factory, AuditAction.ALERT_TEST).status == AuditStatus.FAIL
+
+
+def test_alert_test_without_configuration_fails(ready, monkeypatch, capsys):
+    run, factory, _ = ready
+    monkeypatch.setattr(settings, "SMTP_HOST", None)
+    assert run("alert-test", "--as", "admin", passwords=[ADMIN_PW]) == 1
+    assert "SMTP_HOST" in capsys.readouterr().out
+    event = _last_event(factory, AuditAction.ALERT_TEST)
+    assert event.status == AuditStatus.FAIL

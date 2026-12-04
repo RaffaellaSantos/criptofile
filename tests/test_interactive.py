@@ -465,10 +465,9 @@ def test_crypto_menu_full_flow_encrypt_to_decrypt(iam_env, fake_silo, qscript, c
 
     with iam_env.factory() as db:
         grants = list(db.scalars(select(FilePermission)).all())
-        objetos = db.scalars(select(File.encrypted_path)).all()
     # revoke removeu a outorga do bob; resta apenas a concessão KEK do dono.
-    assert [(g.user_id, g.wrap_alg) for g in grants][0][1] == "KEK"
     assert len(grants) == 1
+    assert grants[0].wrap_alg == "KEK"
     assert not fake_silo.exists(enc)  # o objeto .enc é consumido pelo decrypt
     texto = (iam_env.tmp_path / "admin" / "doc.txt").read_text()
     assert texto == "versao 2 do documento"

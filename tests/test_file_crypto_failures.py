@@ -206,9 +206,9 @@ def test_update_content_unreadable_between_checks_fails_and_audits(env):
                 os.chmod(str(novo), 0o000)
         return real_open(path, *args, **kwargs)
 
-    with unittest.mock.patch.object(builtins, "open", side_effect=open_e_chmod):
-        with pytest.raises(FilePermissionError, match="Sem permissão ao ler"):
-            crypto.update_file(bob_session, enc_path, str(novo))
+    with unittest.mock.patch.object(builtins, "open", side_effect=open_e_chmod), \
+            pytest.raises(FilePermissionError, match="Sem permissão ao ler"):
+        crypto.update_file(bob_session, enc_path, str(novo))
     os.chmod(str(novo), 0o600)
 
     row = _file_row(factory)
@@ -418,7 +418,7 @@ def test_revoke_silo_read_fail_audits_and_keeps_object(
 ):
     """Leitura do objeto para a rotação falhando: objeto fica como estava e o
     evento carrega o motivo específico (S3 ou rede)."""
-    factory, crypto, admin_session, bob_session, tmp_path = env
+    factory, crypto, admin_session, _, tmp_path = env
     enc_path = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
     crypto.share_file(admin_session, enc_path, "bob", Permission.READ)
     storage_key = _file_row(factory).encrypted_path
@@ -533,7 +533,7 @@ def test_private_key_recovery_without_registered_public_key_fails(env, fake_silo
 
     from app.model.user_model import User
 
-    origem = _grant_rsa_sem_chave(
+    _grant_rsa_sem_chave(
         factory, factory, crypto, admin_session, bob_session, tmp_path
     )
     with factory() as db:
@@ -558,9 +558,8 @@ def test_private_key_recovery_ignores_invalid_temporaries(env, fake_silo, tmp_pa
     factory, crypto, admin_session, bob_session, tmp_path = env
     from Crypto.PublicKey import RSA
 
-    from app.utils.cryptography_utils import public_key_of
 
-    origem = _grant_rsa_sem_chave(
+    _grant_rsa_sem_chave(
         factory, factory, crypto, admin_session, bob_session, tmp_path
     )
     workspace = tmp_path / "bob"

@@ -226,18 +226,6 @@ def _publish_new(src: str, dst: str) -> None:
         os.remove(src)
 
 
-def _installed_by_recovery(tmp_path: str, error: OSError) -> bool:
-    """O `os.replace` falhou porque o temporário não existe mais: um leitor já
-    o instalou no lugar do .enc (recuperação de gravação travada). Arquivo e
-    banco estão coerentes; desfazer a operação agora os dessincronizaria."""
-    if isinstance(error, FileNotFoundError) and not os.path.exists(tmp_path):
-        logger.info(
-            "RECOVERED_BY_READER: '%s' já foi instalado por outro processo.", tmp_path
-        )
-        return True
-    return False
-
-
 def _discard(path: str) -> None:
     """Apaga (com sobrescrita) um arquivo parcial ou temporário; nunca levanta."""
     with contextlib.suppress(OSError):
@@ -1192,71 +1180,19 @@ class FileCryptoService:
         encrypted_path: str,
         action: AuditAction,
         reason: str,
-        recover: Callable[[], bool] | None = None,
     ) -> None:
         """Distingue adulteração de leitura cruzada com uma alteração legítima.
 
         Se a versão do arquivo mudou desde a leitura dos metadados (ou muda
         logo em seguida, quando outra operação está entre o commit e a troca
-        do arquivo), a leitura é repetida. Se uma gravação interrompida pôde
-        ser recuperada (`recover`), também. Caso contrário, é adulteração.
+        do arquivo), a leitura é repetida. Caso contrário, é adulteração.
         """
         if self._file_version(file_id) != version:
-            raise _ConcurrentChange()
-        if recover is not None and recover():
             raise _ConcurrentChange()
         time.sleep(CONCURRENT_SETTLE_SECONDS)
         if self._file_version(file_id) != version:
             raise _ConcurrentChange()
         self._integrity_violation(session, encrypted_path, reason, action)
-
-    def _recover_interrupted_write(
-        self,
-        session: Session,
-        file_id: str,
-        sha256_hash: str,
-        dek: bytes,
-        encrypted_path: str,
-    ) -> bool:
-        """Conclui um `update`/`revoke` interrompido entre o commit e a troca.
-
-        Nesse caso o banco já descreve o conteúdo novo (hash e DEK) e o .enc
-        novo ficou num temporário ao lado do antigo. Só um temporário com o
-        mesmo file_id que confira com a DEK e o hash registrados é instalado:
-        um arquivo apenas adulterado nunca passa nessa validação.
-        """
-        enc_abs = abs_path(encrypted_path)
-        for candidate in _stale_temps(
-            os.path.dirname(enc_abs), "enc", RECOVERY_MIN_AGE_SECONDS
-        ):
-            try:
-                with open(candidate, "rb") as tmp_file:
-                    if tmp_file.read(FILE_ID_SIZE) != file_id.encode("ascii"):
-                        continue
-                    if decrypt_stream(tmp_file, None, dek) != sha256_hash:
-                        continue
-                os.replace(candidate, enc_abs)
-            except (OSError, ValueError):
-                continue
-            self._record_recovery(
-                session, encrypted_path, candidate, "gravação do arquivo cifrado"
-            )
-            return True
-        return False
-
-    def _record_recovery(
-        self, session: Session, encrypted_path: str, candidate: str, what: str
-    ) -> None:
-        logger.warning(
-            "RECOVERY: %s interrompida concluída a partir de '%s'.", what, candidate
-        )
-        self.audit.record(
-            AuditAction.RECOVERY,
-            user_id=session.user_id,
-            username=session.username,
-            resource_id=encrypted_path,
-            details={"recovered": what, "from": os.path.basename(candidate)},
-        )
 
     def _retrying(
         self,

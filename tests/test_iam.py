@@ -438,7 +438,8 @@ def test_duplicate_username_committed_concurrently_is_rejected(service):
     """SELECT de unicidade passa, mas outro processo comita o mesmo username
     antes do commit deste: a violação de integridade vira UserAlreadyExists
     com a mesma mensagem de domínio."""
-    from sqlalchemy import event, select as sa_select
+    from sqlalchemy import event
+    from sqlalchemy import select as sa_select
     from sqlalchemy.orm import Session as SASession
 
     admin = _admin(service)
@@ -484,7 +485,6 @@ _NITPICK = {}
 def _crypto_env(service, tmp_path, monkeypatch):
     """Admin com par de chaves RSA local e um arquivo próprio (concessão KEK
     para o dono), com workspace apontado para `tmp_path`."""
-    from app.service import file_cryptography_service as fcs
     from app.service.file_cryptography_service import FileCryptoService
 
     workspace = tmp_path / "workspace" / "admin"
@@ -511,14 +511,13 @@ def test_password_change_rewraps_kek_grant_and_private_key(
 ):
     """`change_password` re-envolve a DEK do dono com a KEK nova e substitui
     o `private.pem` local; com a nova senha tudo decifra, com a antiga nada."""
-    import uuid
 
     from sqlalchemy import select as sa_select
 
-    from app.model.file_model import File, FilePermission
+    from app.model.file_model import FilePermission
     from app.utils.cryptography_utils import decrypt_with_kek
 
-    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    _, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
     with service._factory() as db:
         user = db.scalar(sa_select(User).where(User.username == "admin"))
         salt = user.salt
@@ -565,9 +564,9 @@ def test_password_change_key_swap_failure_keeps_old_password_valid(
 
     from app.utils.cryptography_utils import decrypt_with_kek
 
-    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    _, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
     priv_path = workspace / "private.pem"
-    priv_enc = priv_path.read_bytes()
+    priv_antes = priv_path.read_bytes()
     real_replace = os_mod.replace
 
     def replace_que_quebra(src, dst, **kwargs):
@@ -579,6 +578,9 @@ def test_password_change_key_swap_failure_keeps_old_password_valid(
 
     with pytest.raises(OSError, match="EIO simulado"):
         service.change_password("admin", ADMIN_PW, "NovaSenha123")
+
+    # O replace que falhou não deixou a chave alterada no disco.
+    assert priv_path.read_bytes() == priv_antes
 
     # A troca abortou: nada mudou. (O patch do `os.replace` só afeta o
     # destino private.pem; os demais usos delegam ao `os.replace` real, e o
@@ -596,7 +598,8 @@ def test_brute_force_window_reads_tz_aware_timestamps(service, monkeypatch):
     DateTime(timezone=True)) entram na contagem de força bruta."""
     from datetime import UTC as _UTC
 
-    from sqlalchemy import select as sa_select, update as sa_update
+    from sqlalchemy import select as sa_select
+    from sqlalchemy import update as sa_update
 
     _fails(service, 3)
     with service._factory() as db:
@@ -630,7 +633,7 @@ def test_password_change_commit_failure_restores_private_key(
     from sqlalchemy import event
     from sqlalchemy.orm import Session as SASession
 
-    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    _, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
     priv_path = workspace / "private.pem"
     priv_antes = priv_path.read_bytes()
 

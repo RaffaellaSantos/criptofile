@@ -388,7 +388,6 @@ def test_unwritable_cooldown_state_logs_warning_and_sends(smtp, make_logger, tmp
 def test_flush_alerts_from_root_logger(smtp, tmp_path):
     """`flush_alerts()` varre os handlers do logger raiz installed pelo
     setup_logging e envia o que estiver bufferizado."""
-    import os
 
     handler = EmailAlertHandler(state_file=tmp_path / "state.json", cooldown=0)
     raiz = logging.getLogger()

@@ -14,6 +14,7 @@ from typing import BinaryIO, TypeVar
 from minio import S3Error
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session as DBSession
+from urllib3.exceptions import HTTPError
 
 from app.core.config import data_dir, settings
 from app.core.notifier import alert
@@ -601,6 +602,17 @@ class FileCryptoService:
             raise FilePermissionError(
                 f"Falha ao gravar o arquivo cifrado no armazenamento seguro: {e}"
             ) from e
+        except HTTPError as e:
+            # Falha de rede do cliente Minio (conexão recusada, timeout, tentativas
+            # esgotadas): chega como exceção crua e viraria erro interno não
+            # previsto; tratada aqui como indisponibilidade do armazenamento.
+            logger.error("SILO_UPLOAD_FAIL: Falha de rede ao enviar ao SILO: %s", e)
+            self._audit_encrypt_fail(
+                session, file_path, target, "falha de rede no storage remoto"
+            )
+            raise FilePermissionError(
+                f"Falha ao gravar o arquivo cifrado no armazenamento seguro: {e}"
+            ) from e
         except OSError as e:
             logger.error("ERRO_OS: Falha ao ler arquivo fonte: %s", e)
             self._audit_encrypt_fail(
@@ -947,6 +959,17 @@ class FileCryptoService:
             raise FilePermissionError(
                 f"Não foi possível atualizar o arquivo cifrado no SILO: {e}"
             ) from e
+        except HTTPError as e:
+            self._bump_version(
+                file_id, access.version + 1, sha256_hash=access.sha256_hash
+            )
+            logger.error("SILO_UPDATE_FAIL: Falha de rede ao atualizar objeto: %s", e)
+            self._audit_fail(
+                session, action, access.storage_key, "falha de rede ao gravar no SILO"
+            )
+            raise FilePermissionError(
+                f"Não foi possível atualizar o arquivo cifrado no SILO: {e}"
+            ) from e
 
         self._finalize_version(file_id, access.version + 1)
 
@@ -1114,6 +1137,13 @@ class FileCryptoService:
             )
             raise FilePermissionError(
                 f"Falha ao recuperar o arquivo encriptado do SILO: {e}"
+            ) from e
+        except HTTPError as e:
+            self._audit_fail(
+                session, action, access.storage_key, "erro de rede ao ler o objeto"
+            )
+            raise FilePermissionError(
+                f"Falha de rede ao recuperar o arquivo encriptado do SILO: {e}"
             ) from e
 
         if len(raw_enc) < ENC_HEADER_SIZE:
@@ -1697,6 +1727,16 @@ class FileCryptoService:
                 session, storage_key, target_username, "erro ao ler objeto do SILO"
             )
             raise FilePermissionError(f"Erro ao ler objeto no SILO: {e}") from e
+        except HTTPError as e:
+            self._audit_revoke_fail(
+                session,
+                storage_key,
+                target_username,
+                "erro de rede ao ler objeto do SILO",
+            )
+            raise FilePermissionError(
+                f"Erro de rede ao ler objeto do SILO: {e}"
+            ) from e
 
         enc_stream = io.BytesIO(raw_enc[FILE_ID_SIZE:])
         reenc_buffer = io.BytesIO()
@@ -1750,6 +1790,17 @@ class FileCryptoService:
             logger.error("SILO_REENCRYPT_FAIL: Falha ao gravar objeto rotacionado: %s", e)
             self._audit_revoke_fail(
                 session, storage_key, target_username, "falha ao gravar no SILO"
+            )
+            raise FilePermissionError(
+                f"Não foi possível substituir o arquivo cifrado no SILO: {e}. A revogação foi desfeita."
+            ) from e
+        except HTTPError as e:
+            self._restore_grants(file_id, snapshot)
+            logger.error(
+                "SILO_REENCRYPT_FAIL: Falha de rede ao gravar objeto rotacionado: %s", e
+            )
+            self._audit_revoke_fail(
+                session, storage_key, target_username, "falha de rede ao gravar no SILO"
             )
             raise FilePermissionError(
                 f"Não foi possível substituir o arquivo cifrado no SILO: {e}. A revogação foi desfeita."

@@ -282,7 +282,8 @@ def prompt_iam_commands() -> None:
         case "login":
             username = questionary.text("Username:", validate=str_val).ask()
             if username is None:
-                cmd_login(Namespace(username=validate_str(username)))
+                return
+            cmd_login(Namespace(username=validate_str(username)))
 
         case "user-add":
             answers = questionary.form(

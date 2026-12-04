@@ -296,3 +296,179 @@ def test_audit_menu_report_with_json_export(iam_env, qscript, capsys, tmp_path):
     assert "Relatório exportado" in capsys.readouterr().out
 
 
+
+
+def test_iam_menu_admin_init_cancelled(iam_env, qscript):
+    """Cancelar o username do bootstrap interativo não cria usuário algum."""
+    qscript("admin-init", None)
+
+    prompt_iam_commands()
+
+    from sqlalchemy import func, select
+
+    from app.model.user_model import User
+
+    with iam_env.factory() as db:
+        total = db.scalar(select(func.count()).select_from(User))
+    assert total == 1  # apenas o ADMIN do bootstrap
+
+
+def test_iam_menu_user_role_cancelled(iam_env, qscript):
+    """Form do user-role cancelado (Ctrl-C) não altera papel nenhum."""
+    qscript("user-role", None)
+
+    prompt_iam_commands()
+
+    with iam_env.factory() as db:
+        from sqlalchemy import select
+
+        from app.model.audit_log_model import AuditLog
+
+        cargos = [
+            e
+            for e in db.scalars(select(AuditLog)).all()
+            if e.action_type == "USER_ROLE_CHANGE"
+        ]
+    assert cargos == []
+
+
+def test_iam_menu_user_role_flow(iam_env, qscript, capsys):
+    from app.model.user_model import Role
+
+    iam = iam_env.iam
+    admin = iam.authenticate("admin", ADMIN_PW)
+    iam.register_user(admin, "carol", "Carol12345", Role.USER)
+
+    qscript(
+        "user-role",
+        {"as_user": "admin", "username": "carol", "role": Role.ADMIN},
+    )
+    iam_env.passwords.append(ADMIN_PW)
+
+    prompt_iam_commands()
+
+    carol = iam.authenticate("carol", "Carol12345")
+    assert carol.role == Role.ADMIN
+
+
+def test_change_password_menu_cancelled_at_new_password(iam_env, qscript):
+    """Cancelar a tela de nova senha aborta sem tocar na senha atual."""
+    qscript(ADMIN_PW, None)
+
+    iam_commands.cmd_change_password(argparse.Namespace(username="admin"))
+
+    iam_env.iam.authenticate("admin", ADMIN_PW)
+
+
+def test_iam_menu_change_password_flow(iam_env, qscript, capsys):
+    qscript("change-password", "admin", ADMIN_PW, "NovaSenha123", "NovaSenha123")
+
+    prompt_iam_commands()
+
+    assert "alterada com sucesso" in capsys.readouterr().out
+    iam_env.iam.authenticate("admin", "NovaSenha123")
+
+
+def test_crypto_menu_interactive_forms_cancelled(qscript, iam_env):
+    """Ctrl-C no form de cada ação do submenu de arquivos retorna ao menu."""
+    for acao in ("decrypt", "share", "update", "revoke", "verify"):
+        qscript(acao, None)
+        prompt_file_cryptography_commands()
+
+
+def test_audit_menu_report_cancelled_at_form(qscript):
+    """Ctrl-C no form do relatório fecha o menu sem rodar o comando."""
+    qscript("audit-report", None)
+
+    prompt_audit_commands()
+
+
+def test_audit_menu_report_with_export_path_cancelled(iam_env, qscript, capsys):
+    """Exportação cancelada (Enter/Ctrl-C no caminho) não gera arquivo."""
+    qscript(
+        "audit-report",
+        {"as_user": "admin", "user": "", "action_filter": None, "export": "json"},
+        None,
+    )
+
+    prompt_audit_commands()
+
+    assert "Relatório exportado" not in capsys.readouterr().out
+
+
+def test_crypto_menu_full_flow_encrypt_to_decrypt(iam_env, fake_silo, qscript, capsys):
+    """Fluxo feliz completo pelo menu: encrypt, share (modify), verify, update,
+    revoke e decrypt. Cada tela com as respostas scriptadas e as senhas na
+    ordem via getpass (ADMIN, ADMIN, BOB, BOB, ADMIN, ADMIN)."""
+    from sqlalchemy import select
+
+    from app.model.file_model import File, FilePermission
+    from app.model.user_model import Role
+
+    BOB_PW = "Bob123456"
+    (iam_env.tmp_path / "bob").mkdir()
+    iam_env.iam.register_user(
+        iam_env.iam.authenticate("admin", ADMIN_PW), "bob", BOB_PW, Role.USER
+    )
+
+    origem = iam_env.tmp_path / "doc.txt"
+    origem.write_bytes(b"versao 1 do documento")
+    novo = iam_env.tmp_path / "novo.txt"
+    novo.write_bytes(b"versao 2 do documento")
+
+    # encrypt pelo menu (sem alvo: DEK fica com a KEK do dono)
+    qscript("encrypt", {"path": str(origem), "username": "admin", "target": ""})
+    iam_env.passwords.append(ADMIN_PW)
+    prompt_file_cryptography_commands()
+    capsys.readouterr()
+
+    with iam_env.factory() as db:
+        enc = db.scalars(select(File.encrypted_path)).one()
+
+    # genkeys do bob (para receber a DEK via RSA)
+    qscript("genkeys", {"username": "bob", "force": False})
+    iam_env.passwords.append(BOB_PW)
+    prompt_file_cryptography_commands()
+    capsys.readouterr()
+
+    # share MODIFY para bob
+    qscript(
+        "share",
+        {"path": enc, "username": "admin", "target": "bob", "permission": "modify"},
+    )
+    iam_env.passwords.append(ADMIN_PW)
+    prompt_file_cryptography_commands()
+    capsys.readouterr()
+
+    # verify como bob (DEK via RSA)
+    qscript("verify", {"path": enc, "username": "bob"})
+    iam_env.passwords.append(BOB_PW)
+    prompt_file_cryptography_commands()
+    assert "está ÍNTEGRO" in capsys.readouterr().out
+
+    # update pelo bob
+    qscript("update", {"path": enc, "content": str(novo), "username": "bob"})
+    iam_env.passwords.append(BOB_PW)
+    prompt_file_cryptography_commands()
+    capsys.readouterr()
+
+    # revoke do bob, pelo admin (rotação de DEK)
+    qscript("revoke", {"path": enc, "username": "admin", "target": "bob"})
+    iam_env.passwords.append(ADMIN_PW)
+    prompt_file_cryptography_commands()
+    capsys.readouterr()
+
+    # decrypt pelo admin (texto claro vai ao workspace dele)
+    qscript("decrypt", {"path": enc, "username": "admin"})
+    iam_env.passwords.append(ADMIN_PW)
+    prompt_file_cryptography_commands()
+
+    with iam_env.factory() as db:
+        grants = list(db.scalars(select(FilePermission)).all())
+        objetos = db.scalars(select(File.encrypted_path)).all()
+    # revoke removeu a outorga do bob; resta apenas a concessão KEK do dono.
+    assert [(g.user_id, g.wrap_alg) for g in grants][0][1] == "KEK"
+    assert len(grants) == 1
+    assert not fake_silo.exists(enc)  # o objeto .enc é consumido pelo decrypt
+    texto = (iam_env.tmp_path / "admin" / "doc.txt").read_text()
+    assert texto == "versao 2 do documento"

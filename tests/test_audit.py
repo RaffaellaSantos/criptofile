@@ -376,3 +376,105 @@ def test_append_gives_up_after_repeated_conflicts(audit, factory, monkeypatch):
     )
     with pytest.raises(AuditError, match="encadear"):
         audit.record(AuditAction.LOGIN, username="b")
+
+
+# Falhas na resolução da chave do log (AUDIT_HMAC_KEY / key file) ------------ #
+
+def test_env_key_with_wrong_byte_length_raises_audit_error(factory, monkeypatch, tmp_path):
+    """AUDIT_HMAC_KEY válido como hex, mas com tamanho diferente de 32 bytes:
+    rejeitada com mensagem explícita (evita chave truncada silenciosamente)."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "AUDIT_HMAC_KEY", "00" * 10)
+    with pytest.raises(AuditError, match="exatamente 32 bytes"):
+        AuditService(factory, key_file=str(tmp_path / ".audit_key_len"))
+
+
+def test_key_file_created_by_concurrent_process_is_reused(factory, monkeypatch, tmp_path):
+    """Outro processo cria o key file entre o `exists()` e o `open(O_EXCL)`:
+    a chave existente é lida em vez de sobrescrever, e o log antigo validado."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "AUDIT_HMAC_KEY", None)
+    key_file = tmp_path / ".audit_key"
+    first = AuditService(factory, key_file=str(key_file))
+    first.record(AuditAction.LOGIN, username="admin")
+    real_exists = os.path.exists
+
+    def exists_que_nega(path):
+        """Corrida: na hora do exists() o arquivo ainda 'não existe'."""
+        return False if path == str(key_file) else real_exists(path)
+
+    monkeypatch.setattr("app.service.audit_service.os.path.exists", exists_que_nega)
+
+    second = AuditService(factory, key_file=str(key_file))
+    assert second.verify_integrity() == []
+
+
+# Evidência de truncamento e ponta forjada ---------------------------------- #
+
+
+def test_new_event_after_forged_head_keeps_evidence(audit, factory, tmp_path):
+    """Ponta registrada com MAC forjado (formato válido): `_head_is_valid`
+    recusa, e novos eventos NÃO sobrescrevem a evidência do truncamento."""
+    audit.record(AuditAction.LOGIN, username="a")
+    head = tmp_path / ".audit_key.head"
+    signature = audit._read_head()[0]
+    head.write_text(f"{signature} {'ab' * 32}")
+
+    audit.record(AuditAction.LOGIN, username="b")
+
+    # A ponta forjada segue intocada como evidência.
+    assert head.read_text().split()[1] == "ab" * 32
+    assert audit.verify_integrity() == [AUDIT_TRUNCATED]
+
+
+@pytest.mark.parametrize(
+    ("writer",),
+    [
+        pytest.param(lambda p: p.write_text("não-é-assiiï"), id="bytes-nao-ascii"),
+        pytest.param(lambda p: os.chmod(p, 0o000), id="permissao-negada"),
+    ],
+)
+def test_unreadable_head_is_reported_as_truncation(audit, factory, tmp_path, writer):
+    """Head ilegível (binário ou sem permissão) não pode silenciar o alarme:
+    tratado como ponte indeterminada → truncamento reportado."""
+    audit.record(AuditAction.LOGIN, username="a")
+    head = tmp_path / ".audit_key.head"
+    writer(head)
+
+    try:
+        assert audit.verify_integrity() == [AUDIT_TRUNCATED]
+    finally:
+        if head.exists():
+            head.chmod(0o600)
+
+
+# Exportação CEF ------------------------------------------------------------ #
+
+def test_export_cef_fail_event_uses_high_severity(audit):
+    """Evento comum com status FAIL tem severidade CEF alta (7), entre o
+    informativo (3) e o de alerta (10)."""
+    audit.record(AuditAction.LOGIN, username="bob", status=AuditStatus.FAIL)
+
+    line = next(
+        l
+        for l in audit.export_cef(audit.list_events()).splitlines()
+        if "LOGIN" in l
+    )
+    assert "|LOGIN|7|" in line
+
+
+def test_env_key_with_exact_byte_length_is_used(factory, monkeypatch, tmp_path):
+    """AUDIT_HMAC_KEY hex de exatamente 32 bytes é respeitada (o key file nem
+    é criado), e os eventos assinados com ela validam."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "AUDIT_HMAC_KEY", "ab" * 32)
+    key_file = tmp_path / ".audit_key_env"
+    audit_ref = AuditService(factory, key_file=str(key_file))
+
+    audit_ref.record(AuditAction.LOGIN, username="admin")
+
+    assert audit_ref.verify_integrity() == []
+    assert not key_file.exists()  # a chave do ambiente não migrou para arquivo

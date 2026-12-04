@@ -429,3 +429,199 @@ def test_unknown_user_never_locks_or_alerts(service):
             )
         ).all()
     assert alerts == []
+
+
+
+# Corrida no cadastro (unicidade violada no commit, não no SELECT) ---------- #
+
+def test_duplicate_username_committed_concurrently_is_rejected(service):
+    """SELECT de unicidade passa, mas outro processo comita o mesmo username
+    antes do commit deste: a violação de integridade vira UserAlreadyExists
+    com a mesma mensagem de domínio."""
+    from sqlalchemy import event, select as sa_select
+    from sqlalchemy.orm import Session as SASession
+
+    admin = _admin(service)
+    plantado = [False]
+
+    def plantar_duplicado(session, flush_context, instances):
+        """Cadastro concorrente que só aparece em flush: um usuário com o
+        mesmo username entra na sessão e a constraint dispara no commit."""
+        if plantado[0]:
+            return
+        novos = [o for o in session.new if isinstance(o, User)]
+        if not novos:
+            return
+        plantado[0] = True
+        original = novos[0]
+        session.add(
+            User(
+                username=original.username,
+                password_hash="0" * 64,
+                salt=security.generate_salt().hex(),
+                role=original.role,
+            )
+        )
+
+    event.listen(SASession, "before_flush", plantar_duplicado)
+    try:
+        with pytest.raises(UserAlreadyExistsError, match="carol.*já existe"):
+            service.register_user(admin, "carol", "Carol12345", Role.USER)
+    finally:
+        event.remove(SASession, "before_flush", plantar_duplicado)
+
+    # O rollback desfaz tudo: nenhum 'carol' ficou gravado.
+    with service._factory() as db:
+        carol = db.scalar(sa_select(User).where(User.username == "carol"))
+    assert carol is None
+
+
+# Troca de senha com KEK de arquivos e chave privada no disco ---------------- #
+
+_NITPICK = {}
+
+
+def _crypto_env(service, tmp_path, monkeypatch):
+    """Admin com par de chaves RSA local e um arquivo próprio (concessão KEK
+    para o dono), com workspace apontado para `tmp_path`."""
+    from app.service import file_cryptography_service as fcs
+    from app.service.file_cryptography_service import FileCryptoService
+
+    workspace = tmp_path / "workspace" / "admin"
+    monkeypatch.setattr("app.service.iam_service.data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        FileCryptoService,
+        "_get_user_workspace",
+        lambda self, username: str(workspace),
+    )
+    workspace.mkdir(parents=True)
+    crypto = FileCryptoService(service._factory, service.sessions, service.audit)
+    admin = _admin(service)
+    crypto.generate_keys(admin)
+
+    source = tmp_path / "doc.txt"
+    source.write_bytes(b"conteudo do admin")
+    crypto.encrypt_file(admin, str(source))
+
+    return crypto, admin, workspace
+
+
+def test_password_change_rewraps_kek_grant_and_private_key(
+    service, tmp_path, monkeypatch
+):
+    """`change_password` re-envolve a DEK do dono com a KEK nova e substitui
+    o `private.pem` local; com a nova senha tudo decifra, com a antiga nada."""
+    import uuid
+
+    from sqlalchemy import select as sa_select
+
+    from app.model.file_model import File, FilePermission
+    from app.utils.cryptography_utils import decrypt_with_kek
+
+    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    with service._factory() as db:
+        user = db.scalar(sa_select(User).where(User.username == "admin"))
+        salt = user.salt
+        grant = db.scalar(
+            sa_select(FilePermission.wrapped_dek).where(
+                FilePermission.user_id == admin.user_id
+            )
+        )
+    _, old_kek = security.derive_credentials(ADMIN_PW, bytes.fromhex(salt))
+    dek_antiga = decrypt_with_kek(grant, old_kek)
+    priv_enc = (workspace / "private.pem").read_bytes()
+
+    service.change_password("admin", ADMIN_PW, "NovaSenha123")
+
+    with service._factory() as db:
+        user = db.scalar(sa_select(User).where(User.username == "admin"))
+        grant_nova = db.scalar(
+            sa_select(FilePermission.wrapped_dek).where(
+                FilePermission.user_id == admin.user_id
+            )
+        )
+    _, new_kek = security.derive_credentials("NovaSenha123", bytes.fromhex(user.salt))
+    assert decrypt_with_kek(grant_nova, new_kek) == dek_antiga
+
+    priv_nova = (workspace / "private.pem").read_bytes()
+    assert priv_nova != priv_enc
+    decrypt_with_kek(priv_nova, new_kek)  # abre com a KEK nova
+
+    admin_novo = service.authenticate("admin", "NovaSenha123")
+    assert admin_novo.user_id == admin.user_id
+    with pytest.raises(AuthenticationError):
+        service.authenticate("admin", ADMIN_PW)
+
+
+@pytest.mark.xfail(
+    reason="os.replace do private.pem falha APÓS o commit: a senha nova fica "
+    "válida no banco enquanto a chave local fica com a KEK antiga — e o "
+    "temporário com a chave nova é apagado no finally, sem recuperação possível.",
+    strict=True,
+)
+def test_password_change_key_swap_failure_keeps_old_password_valid(
+    service, tmp_path, monkeypatch
+):
+    """Regressão documentada: a falha do `os.replace` da chave privada deveria
+    abortar a troca (a senha antiga segue válida e a chave local decifra pela
+    KEK antiga). Hoje o banco comita antes do swap e o estado fica
+    inconsistente; este teste falha até o bug ser corrigido."""
+    import os as os_mod
+
+    from sqlalchemy import select as sa_select
+
+    from app.utils.cryptography_utils import decrypt_with_kek
+
+    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    priv_path = workspace / "private.pem"
+    priv_enc = priv_path.read_bytes()
+    real_replace = os_mod.replace
+
+    def replace_que_quebra(src, dst, **kwargs):
+        if dst == str(priv_path):
+            raise OSError(5, "EIO simulado", dst)
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr("app.service.iam_service.os.replace", replace_que_quebra)
+
+    with pytest.raises(OSError, match="EIO simulado"):
+        service.change_password("admin", ADMIN_PW, "NovaSenha123")
+
+    monkeypatch.undo()
+    # Estado desejado: a troca abortou.
+    with service._factory() as db:
+        row = db.scalar(sa_select(User).where(User.username == "admin"))
+    _, old_kek = security.derive_credentials(ADMIN_PW, bytes.fromhex(row.salt))
+    decrypt_with_kek(priv_path.read_bytes(), old_kek)  # a chave segue decifrável
+    admin_velho = service.authenticate("admin", ADMIN_PW)
+    assert admin_velho.user_id == admin.user_id
+
+
+def test_brute_force_window_reads_tz_aware_timestamps(service, monkeypatch):
+    """Falhas registradas com timestamp tz-aware (como o Postgres devolve de
+    DateTime(timezone=True)) entram na contagem de força bruta."""
+    from datetime import UTC as _UTC
+
+    from sqlalchemy import select as sa_select, update as sa_update
+
+    _fails(service, 3)
+    with service._factory() as db:
+        db.execute(
+            sa_update(AuditLog)
+            .where(
+                AuditLog.username == "admin",
+                AuditLog.action_type == AuditAction.LOGIN.value,
+                AuditLog.status == AuditStatus.FAIL.value,
+            )
+            .values(timestamp=datetime.now(_UTC))
+        )
+        db.commit()
+
+    _fails(service, 2)  # 3 falhas tz-aware + 2 novas: além do limite
+    with service._factory() as db:
+        alerts = db.scalars(
+            sa_select(AuditLog).where(
+                AuditLog.action_type == AuditAction.SECURITY_ALERT.value
+            )
+        ).all()
+    assert len(alerts) == 1  # 3 falhas tz-aware + 2 novas contam juntas

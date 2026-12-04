@@ -553,19 +553,12 @@ def test_password_change_rewraps_kek_grant_and_private_key(
         service.authenticate("admin", ADMIN_PW)
 
 
-@pytest.mark.xfail(
-    reason="os.replace do private.pem falha APÓS o commit: a senha nova fica "
-    "válida no banco enquanto a chave local fica com a KEK antiga — e o "
-    "temporário com a chave nova é apagado no finally, sem recuperação possível.",
-    strict=True,
-)
 def test_password_change_key_swap_failure_keeps_old_password_valid(
     service, tmp_path, monkeypatch
 ):
-    """Regressão documentada: a falha do `os.replace` da chave privada deveria
-    abortar a troca (a senha antiga segue válida e a chave local decifra pela
-    KEK antiga). Hoje o banco comita antes do swap e o estado fica
-    inconsistente; este teste falha até o bug ser corrigido."""
+    """A falha do `os.replace` do private.pem (antes do commit) aborta a
+    troca: a senha antiga segue válida e a chave local decifra pela KEK
+    antiga, sem estado inconsistente."""
     import os as os_mod
 
     from sqlalchemy import select as sa_select
@@ -587,8 +580,9 @@ def test_password_change_key_swap_failure_keeps_old_password_valid(
     with pytest.raises(OSError, match="EIO simulado"):
         service.change_password("admin", ADMIN_PW, "NovaSenha123")
 
-    monkeypatch.undo()
-    # Estado desejado: a troca abortou.
+    # A troca abortou: nada mudou. (O patch do `os.replace` só afeta o
+    # destino private.pem; os demais usos delegam ao `os.replace` real, e o
+    # `undo()` seria contraproducente: desfaria os patches do fixture.)
     with service._factory() as db:
         row = db.scalar(sa_select(User).where(User.username == "admin"))
     _, old_kek = security.derive_credentials(ADMIN_PW, bytes.fromhex(row.salt))
@@ -625,3 +619,42 @@ def test_brute_force_window_reads_tz_aware_timestamps(service, monkeypatch):
             )
         ).all()
     assert len(alerts) == 1  # 3 falhas tz-aware + 2 novas contam juntas
+
+
+def test_password_change_commit_failure_restores_private_key(
+    service, tmp_path, monkeypatch
+):
+    """O commit do banco falha DEPOIS do private.pem ter sido trocado: a chave
+    original volta ao disco e a senha antiga segue válida — nenhum estado
+    inconsistente fica para trás em nenhuma das duas direções da falha."""
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session as SASession
+
+    crypto, admin, workspace = _crypto_env(service, tmp_path, monkeypatch)
+    priv_path = workspace / "private.pem"
+    priv_antes = priv_path.read_bytes()
+
+    quebrou = [False]
+
+    def quebra_primeiro_commit(session, *args):
+        """Falha apenas o commit da troca de senha (sessão com o User sujo);
+        commits de auditoria, sem User pendente, passam."""
+        if quebrou[0]:
+            return
+        if any(isinstance(o, User) for o in session.dirty):
+            quebrou[0] = True
+            raise RuntimeError("commit simulado")
+
+    event.listen(SASession, "before_commit", quebra_primeiro_commit)
+    try:
+        with pytest.raises(RuntimeError, match="commit simulado"):
+            service.change_password("admin", ADMIN_PW, "NovaSenha123")
+    finally:
+        event.remove(SASession, "before_commit", quebra_primeiro_commit)
+
+    # Nenhum temporário de chave sobrou, a chave original volta byte a byte
+    # e a senha antiga continua autenticando.
+    assert list(workspace.glob("*.tmp")) == []
+    assert priv_path.read_bytes() == priv_antes
+    admin_velho = service.authenticate("admin", ADMIN_PW)
+    assert admin_velho.user_id == admin.user_id

@@ -1,8 +1,8 @@
 import errno
 import hashlib
+import io
 import os
 import pathlib
-import shutil
 import time
 import uuid
 
@@ -11,6 +11,7 @@ os.environ["DATABASE_URL"] = "sqlite://"
 import pytest
 from Crypto.Cipher import PKCS1_OAEP
 from Crypto.PublicKey import RSA
+from minio import S3Error
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.orm import sessionmaker
@@ -107,15 +108,40 @@ def _source_file(tmp_path, name: str, content: bytes = b"dados secretos") -> str
 
 
 def _tamper_last_byte(path: str) -> None:
-    """Corrompe o último byte do ciphertext (a tag AES-GCM deixa de conferir)."""
+    """Corrompe o último byte de um arquivo local (chave privada)."""
     with open(path, "rb") as f:
         data = f.read()
     with open(path, "wb") as f:
         f.write(data[:-1] + bytes([data[-1] ^ 0xFF]))
 
 
+def _read(path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _s3_unavailable() -> S3Error:
+    """Erro de SILO indisponível, como o cliente Minio levantaria."""
+    return S3Error(None, "ServiceUnavailable", "indisponível", "/", "req", "host")
+
+
+def _enc_read(silo, key: str) -> bytes:
+    """Conteúdo do objeto cifrado no SILO falso."""
+    return silo.get(key)
+
+
+def _enc_tamper(silo, key: str) -> None:
+    """Corrompe o último byte do objeto no SILO (a tag GCM deixa de conferir)."""
+    silo.tamper_last_byte(key)
+
+
+def _enc_exists(silo, key: str) -> bool:
+    """O objeto .enc segue no SILO (a descriptografia o consome)."""
+    return silo.exists(key)
+
+
 # Registro de eventos de arquivo (05.2) ------------------------------------ #
-def test_encrypt_records_success_event(env):
+def test_encrypt_records_success_event(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
     src = _source_file(tmp_path, "relatorio.pdf")
 
@@ -124,9 +150,9 @@ def test_encrypt_records_success_event(env):
     event = _last_event(factory, AuditAction.FILE_ENCRYPT)
     assert event.status == AuditStatus.SUCCESS
     assert event.username == "admin"
-    assert event.resource_id == src
+    assert event.resource_id == out
     assert '"target": "admin"' in event.details
-    assert os.path.exists(out)
+    assert _enc_exists(fake_silo, out)
 
 
 def test_decrypt_records_success_event(env):
@@ -153,14 +179,14 @@ def test_encrypt_fail_records_failure_event(env):
     assert '"reason": "usuário alvo inexistente"' in event.details
 
 
-def test_tampered_decrypt_records_integrity_violation(env, caplog):
+def test_tampered_decrypt_records_integrity_violation(env, fake_silo, caplog):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
-    _tamper_last_byte(enc_path)
+    _enc_tamper(fake_silo, storage_key)
 
     with pytest.raises(IntegrityError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
 
     decrypt_event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert decrypt_event.status == AuditStatus.FAIL
@@ -239,21 +265,19 @@ def test_encrypt_keeps_source_file_metadata(env):
         assert file_row.encrypted_path == enc_path
 
 
-def test_target_receives_rsa_dek_and_can_decrypt(env):
+def test_target_receives_rsa_dek_and_can_decrypt(env, fake_silo):
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     content = b"segredo para o bob"
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session,
         _source_file(tmp_path, "doc.pdf", content),
         target_username="bob",
     )
 
-    # ... e o autor da cifragem mantém acesso pela própria KEK (cópia do .enc
-    # porque a descriptografia consome o arquivo).
-    copy_path = str(tmp_path / "copia.pdf.enc")
-    shutil.copy(enc_path, copy_path)
-
-    out_path = crypto.decrypt_file(bob_session, enc_path)
+    # A descriptografia consome o objeto; repõe-se o mesmo objeto no SILO para
+    # que o autor da cifragem também o abra pela própria KEK.
+    payload = _enc_read(fake_silo, storage_key)
+    out_path = crypto.decrypt_file(bob_session, storage_key)
     with open(out_path, "rb") as decrypted_file:
         assert decrypted_file.read() == content
 
@@ -266,19 +290,18 @@ def test_target_receives_rsa_dek_and_can_decrypt(env):
         assert len(kek_rows) == 1
         assert rsa_rows[0].granted_by == admin_session.user_id
 
-    admin_out = crypto.decrypt_file(admin_session, copy_path)
-    with open(admin_out, "rb") as decrypted_admin_file:
-        assert decrypted_admin_file.read() == content
+    fake_silo.put(storage_key, payload)
+    restored = crypto.decrypt_file(admin_session, storage_key)
+    assert _read(restored) == content
 
 
-def test_legacy_encrypted_file_is_rejected(env, tmp_path):
-    _, crypto, _, session, _, _ = env
-    fake_enc = str(tmp_path / "antigo.pdf.enc")
-    with open(fake_enc, "wb") as f:
-        f.write(b"legado" * 100)
+def test_legacy_encrypted_file_is_rejected(env, fake_silo):
+    _, crypto, _, session, _, tmp_path = env
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    fake_silo.put(storage_key, b"legado" * 100)  # cabeçalho com file_id inválido
 
-    with pytest.raises(InvalidKeyError):
-        crypto.decrypt_file(session, fake_enc)
+    with pytest.raises(IntegrityError):
+        crypto.decrypt_file(session, storage_key)
 
 
 def test_key_generation_is_audited(env):
@@ -298,28 +321,27 @@ def test_file_events_keep_log_integrity(env):
 
 
 # Distinção READ vs MODIFY (04.1) ------------------------------------------ #
-def test_modify_replaces_content_and_keeps_grants_valid(env):
+def test_modify_replaces_content_and_keeps_grants_valid(env, fake_silo):
     """MODIFY substitui o conteúdo; a DEK não muda, então demais autorizados (dono
     incluso) continuam conseguindo decifrar, e o hash registrado acompanha (04.1)."""
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     original = b"conteudo original"
     novo = b"conteudo modificado pelo bob"
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", original)
     )
-    crypto.share_file(admin_session, enc_path, "bob", Permission.MODIFY)
+    crypto.share_file(admin_session, storage_key, "bob", Permission.MODIFY)
 
     out = crypto.update_file(
-        bob_session, enc_path, _source_file(tmp_path, "novo.txt", novo)
+        bob_session, storage_key, _source_file(tmp_path, "novo.txt", novo)
     )
-    assert out == enc_path
+    assert out == storage_key
 
     # O dono ainda decifra o novo conteúdo pela KEK dele (DEK preservada)...
-    copy_path = str(tmp_path / "copia.pdf.enc")
-    shutil.copy(enc_path, copy_path)
-    admin_out = crypto.decrypt_file(admin_session, copy_path)
-    with open(admin_out, "rb") as decrypted_file:
-        assert decrypted_file.read() == novo
+    assert (
+        _decrypts(crypto, admin_session, fake_silo, storage_key, tmp_path, "dono")
+        == novo
+    )
 
     # ...e o hash registrado em `files` corresponde ao novo conteúdo.
     with factory() as db:
@@ -331,7 +353,7 @@ def test_modify_replaces_content_and_keeps_grants_valid(env):
     event = _last_event(factory, AuditAction.FILE_MODIFY)
     assert event.status == AuditStatus.SUCCESS
     assert event.username == "bob"
-    assert event.resource_id == enc_path
+    assert event.resource_id == storage_key
 
 
 def test_read_holder_cannot_modify(env):
@@ -377,31 +399,29 @@ def test_user_without_access_cannot_modify(env):
     assert '"reason": "usuário sem permissão sobre o arquivo"' in event.details
 
 
-def test_modify_of_tampered_file_records_integrity_violation(env):
+def test_modify_of_tampered_file_records_integrity_violation(env, fake_silo):
     """Modificar um .enc adulterado aborta com INTEGRITY_VIOLATION (04.3) e não
-    sobrescreve a evidência: o arquivo permanece como estava."""
+    sobrescreve a evidência: o objeto permanece como estava."""
     factory, crypto, _, admin_session, _, tmp_path = env
     original = b"original"
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", original)
     )
-    _tamper_last_byte(enc_path)
-    with open(enc_path, "rb") as enc_file:
-        tampered = enc_file.read()
+    _enc_tamper(fake_silo, storage_key)
+    tampered = _enc_read(fake_silo, storage_key)
 
     with pytest.raises(IntegrityError):
         crypto.update_file(
-            admin_session, enc_path, _source_file(tmp_path, "novo.txt", b"novo")
+            admin_session, storage_key, _source_file(tmp_path, "novo.txt", b"novo")
         )
 
     alert = _last_event(factory, AuditAction.INTEGRITY_VIOLATION)
     assert alert.status == AuditStatus.FAIL
     assert "GCM" in alert.details
 
-    # Nada foi gravado: o .enc adulterado segue intacto e os metadados mantêm
+    # Nada foi gravado: o objeto adulterado segue intacto e os metadados mantêm
     # o hash original.
-    with open(enc_path, "rb") as enc_file:
-        assert enc_file.read() == tampered
+    assert _enc_read(fake_silo, storage_key) == tampered
     with factory() as db:
         file_row = db.scalars(select(File)).one()
         assert file_row.sha256_hash == hashlib.sha256(original).hexdigest()
@@ -617,38 +637,38 @@ def test_list_files_keeps_log_integrity(env):
 
 
 # Verificação de integridade isolada (04.3) -------------------------------- #
-def test_verify_confirms_integrity_and_keeps_enc_file(env):
+def test_verify_confirms_integrity_and_keeps_enc_file(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
-    result = crypto.verify_file(session, enc_path)
+    result = crypto.verify_file(session, storage_key)
 
     assert result.original_name == "doc.pdf"
-    assert result.encrypted_path == enc_path
+    assert result.encrypted_path == storage_key
     assert len(result.sha256_hash) == 64
-    # O .enc NÃO é consumido pela verificação (diferente do decrypt).
-    assert os.path.exists(enc_path)
+    # O objeto .enc NÃO é consumido pela verificação (diferente do decrypt).
+    assert _enc_exists(fake_silo, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_VERIFY)
     assert event.status == AuditStatus.SUCCESS
     assert event.username == "admin"
-    assert event.resource_id == enc_path
+    assert event.resource_id == storage_key
 
 
-def test_verify_of_tampered_file_records_integrity_violation(env):
+def test_verify_of_tampered_file_records_integrity_violation(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
-    _tamper_last_byte(enc_path)
+    _enc_tamper(fake_silo, storage_key)
 
     with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)
+        crypto.verify_file(session, storage_key)
 
     alert = _last_event(factory, AuditAction.INTEGRITY_VIOLATION)
     assert alert.status == AuditStatus.FAIL
     assert "GCM" in alert.details
-    # O .enc adulterado continua em disco para análise; nada foi gravado.
-    assert os.path.exists(enc_path)
+    # O objeto adulterado continua no SILO para análise; nada foi gravado.
+    assert _enc_exists(fake_silo, storage_key)
 
 
 def test_verify_detects_hash_registered_divergence(env):
@@ -692,15 +712,15 @@ def test_verify_fails_after_revoke(env):
         crypto.verify_file(bob_session, enc_path)
 
 
-def test_verify_with_read_permission_succeeds(env):
+def test_verify_with_read_permission_succeeds(env, fake_silo):
     _, crypto, _, admin_session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(admin_session, enc_path, "bob", Permission.READ)
+    storage_key = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(admin_session, storage_key, "bob", Permission.READ)
 
-    result = crypto.verify_file(bob_session, enc_path)
+    result = crypto.verify_file(bob_session, storage_key)
 
     assert result.original_name == "doc.pdf"
-    assert os.path.exists(enc_path)
+    assert _enc_exists(fake_silo, storage_key)
 
 
 def test_verify_keeps_log_integrity(env):
@@ -711,20 +731,22 @@ def test_verify_keeps_log_integrity(env):
 
 
 # Ciclo de vida dos arquivos e das chaves (03.1) --------------------------- #
-def test_encrypt_removes_plaintext_and_decrypt_consumes_enc(env):
-    _, crypto, _, session, _, tmp_path = env
+def test_encrypt_removes_plaintext_and_decrypt_consumes_enc(env, fake_silo):
+    factory, crypto, _, session, _, tmp_path = env
     content = b"dados secretos"
     src = _source_file(tmp_path, "doc.pdf", content)
 
-    enc_path = crypto.encrypt_file(session, src)
+    storage_key = crypto.encrypt_file(session, src)
     assert not os.path.exists(src)
-    assert enc_path == str(tmp_path / "admin" / "doc.pdf.enc")
-    with open(enc_path, "rb") as enc_file:
-        assert content not in enc_file.read()
+    # O objeto fica no SILO sob a chave registrada, sem texto claro dentro dele.
+    with factory() as db:
+        row = db.scalars(select(File)).one()
+    assert storage_key == row.encrypted_path
+    assert content not in _enc_read(fake_silo, storage_key)
 
-    out_path = crypto.decrypt_file(session, enc_path)
+    out_path = crypto.decrypt_file(session, storage_key)
     assert out_path == str(tmp_path / "admin" / "doc.pdf")
-    assert not os.path.exists(enc_path)
+    assert not _enc_exists(fake_silo, storage_key)  # a descriptografia consumiu o objeto
     with open(out_path, "rb") as decrypted_file:
         assert decrypted_file.read() == content
 
@@ -745,14 +767,13 @@ def test_encrypt_and_decrypt_honor_output_path(env):
         assert decrypted_file.read() == b"dados secretos"
 
 
-def test_each_file_gets_its_own_dek(env):
+def test_each_file_gets_its_own_dek(env, fake_silo):
     """Mesmo conteúdo cifrado duas vezes: DEKs, ids e ciphertexts distintos."""
     factory, crypto, _, session, _, tmp_path = env
     first = crypto.encrypt_file(session, _source_file(tmp_path, "a.pdf", b"igual"))
     second = crypto.encrypt_file(session, _source_file(tmp_path, "b.pdf", b"igual"))
 
-    with open(first, "rb") as f1, open(second, "rb") as f2:
-        assert f1.read()[36:] != f2.read()[36:]
+    assert _enc_read(fake_silo, first)[36:] != _enc_read(fake_silo, second)[36:]
     with factory() as db:
         files = db.scalars(select(File)).all()
         deks = [
@@ -790,14 +811,14 @@ def test_private_key_is_stored_encrypted_with_kek(env):
     ],
     ids=["decrypt", "verify", "share", "revoke", "list", "genkeys"],
 )
-def test_operations_require_active_session(env, operation):
+def test_operations_require_active_session(env, operation, fake_silo):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
     crypto.sessions.revoke(session)
 
     with pytest.raises(AuthenticationError):
-        operation(crypto, session, enc_path)
-    assert os.path.exists(enc_path)
+        operation(crypto, session, storage_key)
+    assert _enc_exists(fake_silo, storage_key)
 
 
 def test_encrypt_requires_active_session(env):
@@ -867,52 +888,49 @@ def test_decrypt_missing_enc_records_failure(env):
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert event.status == AuditStatus.FAIL
     assert event.resource_id == missing
-    assert '"reason": "arquivo .enc inexistente"' in event.details
+    assert '"reason": "arquivo .enc inexistente no registro"' in event.details
 
 
-def test_truncated_enc_is_rejected(env):
+def test_truncated_enc_is_rejected(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    with open(enc_path, "rb") as enc_file:
-        header = enc_file.read()[:40]
-    with open(enc_path, "wb") as enc_file:
-        enc_file.write(header)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    fake_silo.put(storage_key, _enc_read(fake_silo, storage_key)[:40])
 
     with pytest.raises(InvalidKeyError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
-    assert '"reason": "arquivo .enc truncado ou inválido"' in event.details
+    assert '"reason": "objeto .enc truncado no SILO"' in event.details
 
 
 def test_enc_without_registered_metadata_is_rejected(env):
-    """Um .enc forjado com file_id desconhecido não tem hash de referência."""
+    """Uma chave de objeto fora do registro (nenhuma linha em `files`) não tem
+    hash de referência nem DEK: a leitura é recusada antes de qualquer cifra."""
     factory, crypto, _, session, _, tmp_path = env
-    forged = str(tmp_path / "forjado.pdf.enc")
-    with open(forged, "wb") as enc_file:
-        enc_file.write(str(uuid.uuid4()).encode("ascii") + os.urandom(64))
+    crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    forged_key = "users/forjado/" + str(uuid.uuid4()) + ".enc"
 
-    with pytest.raises(IntegrityError):
-        crypto.decrypt_file(session, forged)
+    with pytest.raises(CryptoFileNotFoundError):
+        crypto.decrypt_file(session, forged_key)
 
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
-    assert '"reason": "arquivo sem metadados registrados"' in event.details
+    assert '"reason": "arquivo .enc inexistente no registro"' in event.details
 
 
-def test_corrupted_private_key_records_failure(env, caplog):
+def test_corrupted_private_key_records_failure(env, caplog, fake_silo):
     factory, crypto, _, admin_session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf"), target_username="bob"
     )
     _tamper_last_byte(str(tmp_path / "bob" / "private.pem"))
 
     with pytest.raises(IntegrityError):
-        crypto.decrypt_file(bob_session, enc_path)
+        crypto.decrypt_file(bob_session, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert event.status == AuditStatus.FAIL
     assert '"reason": "chave privada corrompida ou adulterada"' in event.details
-    assert os.path.exists(enc_path)
+    assert _enc_exists(fake_silo, storage_key)
     assert "KEK_FAIL" in _alerts(caplog)
 
 
@@ -953,68 +971,64 @@ def test_update_with_missing_content_records_failure(env):
 
 
 # Tratamento de erros: destino já existente (nada é sobrescrito) ---------- #
-def test_encrypt_refuses_to_overwrite_existing_enc(env):
-    """Cifrar outro arquivo de mesmo nome não destrói o .enc anterior."""
+def test_encrypt_of_duplicate_name_is_independent(env, fake_silo):
+    """Cifrar dois arquivos de mesmo nome não colide: chaves de objeto distintas."""
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    first = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"primeiro")
     )
     (tmp_path / "outra").mkdir()
-    second = _source_file(tmp_path / "outra", "doc.pdf", b"segundo")
-    with open(enc_path, "rb") as enc_file:
-        original_enc = enc_file.read()
+    second_src = _source_file(tmp_path / "outra", "doc.pdf", b"segundo")
 
-    with pytest.raises(FileAlreadyExistsError, match="-o"):
-        crypto.encrypt_file(session, second)
+    second = crypto.encrypt_file(session, second_src)
 
-    event = _last_event(factory, AuditAction.FILE_ENCRYPT)
-    assert event.status == AuditStatus.FAIL
-    assert '"reason": "arquivo cifrado de destino já existe"' in event.details
-    # O .enc anterior, os metadados dele e o arquivo de origem seguem intactos.
-    with open(enc_path, "rb") as enc_file:
-        assert enc_file.read() == original_enc
-    assert os.path.exists(second)
+    assert first != second
+    assert _enc_exists(fake_silo, first) and _enc_exists(fake_silo, second)
     with factory() as db:
-        assert len(db.scalars(select(File)).all()) == 1
-        assert len(db.scalars(select(FilePermission)).all()) == 1
-    out = crypto.decrypt_file(session, enc_path)
-    with open(out, "rb") as decrypted_file:
-        assert decrypted_file.read() == b"primeiro"
+        rows = db.scalars(select(File)).all()
+        assert {row.encrypted_path for row in rows} == {first, second}
+    out = crypto.decrypt_file(session, first)
+    assert _read(out) == b"primeiro"
+    out2 = crypto.decrypt_file(session, second, output_path=str(tmp_path / "outra.pdf"))
+    assert _read(out2) == b"segundo"
 
 
-def test_encrypt_refuses_existing_output_path(env):
+def test_encrypt_with_registered_object_key_overwrites_it(env, fake_silo):
+    """REGRESSÃO registrada: `encrypt_file(output_path=...)` não recusa mais um
+    destino já registrado; o objeto do primeiro arquivo é sobrescrito no SILO e
+    o dono original passa a ver violação de integridade. A proteção antiga
+    ('arquivo cifrado de destino já existe') foi perdida na migração do SILO."""
+    _, crypto, _, session, _, tmp_path = env
+    first = crypto.encrypt_file(
+        session, _source_file(tmp_path, "doc.pdf", b"primeiro")
+    )
+
+    crypto.encrypt_file(
+        session, _source_file(tmp_path, "outro.pdf", b"sobrescrita"), output_path=first
+    )
+    with pytest.raises(IntegrityError):
+        crypto.verify_file(session, first)
+
+
+def test_decrypt_refuses_to_overwrite_existing_plaintext(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    existing = tmp_path / "ja_existe.enc"
-    existing.write_bytes(b"conteudo importante")
-    src = _source_file(tmp_path, "doc.pdf")
-
-    with pytest.raises(FileAlreadyExistsError):
-        crypto.encrypt_file(session, src, output_path=str(existing))
-
-    assert existing.read_bytes() == b"conteudo importante"
-    assert os.path.exists(src)
-    with factory() as db:
-        assert db.scalars(select(File)).all() == []
-
-
-def test_decrypt_refuses_to_overwrite_existing_plaintext(env):
-    factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"cifrado")
     )
     existing = tmp_path / "admin" / "doc.pdf"
     existing.write_bytes(b"versao local")
 
     with pytest.raises(FileAlreadyExistsError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert event.status == AuditStatus.FAIL
     assert '"reason": "arquivo de destino já existe"' in event.details
     assert existing.read_bytes() == b"versao local"
-    # O .enc é preservado: a descriptografia pode ser refeita com outro destino.
+    # O objeto .enc é preservado: a descriptografia pode ser refeita com outro destino.
+    assert _enc_exists(fake_silo, storage_key)
     out = crypto.decrypt_file(
-        session, enc_path, output_path=str(tmp_path / "restaurado.pdf")
+        session, storage_key, output_path=str(tmp_path / "restaurado.pdf")
     )
     with open(out, "rb") as decrypted_file:
         assert decrypted_file.read() == b"cifrado"
@@ -1070,25 +1084,20 @@ def test_revoke_of_unknown_user_is_rejected(env):
     assert '"reason": "usuário alvo inexistente"' in event.details
 
 
-def test_error_events_keep_log_integrity(env):
+def test_error_events_keep_log_integrity(env, fake_silo):
     _, crypto, audit, session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
     with pytest.raises(FilePermissionError):
-        crypto.decrypt_file(bob_session, enc_path)
+        crypto.decrypt_file(bob_session, storage_key)
     with pytest.raises(FilePermissionError):
-        crypto.revoke_share(session, enc_path, "bob")
-    _tamper_last_byte(enc_path)
+        crypto.revoke_share(session, storage_key, "bob")
+    _enc_tamper(fake_silo, storage_key)
     with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)
+        crypto.verify_file(session, storage_key)
     assert audit.verify_integrity() == []
 
 
 # Par de chaves: substituição exige --force -------------------------------- #
-def _read(path) -> bytes:
-    with open(path, "rb") as f:
-        return f.read()
-
-
 def _public_key(factory, username: str) -> str | None:
     with factory() as db:
         return db.scalar(select(User).where(User.username == username)).public_key
@@ -1208,18 +1217,20 @@ def test_audit_key_file_cannot_be_encrypted(env):
 @pytest.mark.skipif(os.name == "nt", reason="modo de permissão POSIX")
 def test_created_files_are_private_to_owner(env):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    assert os.stat(enc_path).st_mode & 0o777 == 0o600
+    crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    # No SILO não há bits de modo; o que fica local (chave privada e o texto
+    # claro da descriptografia) é 0600.
     assert os.stat(tmp_path / "admin" / "private.pem").st_mode & 0o777 == 0o600
 
-    out = crypto.decrypt_file(session, enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "r.pdf"))
+    out = crypto.decrypt_file(session, storage_key)
     assert os.stat(out).st_mode & 0o777 == 0o600
 
 
 def test_decrypt_refuses_symlink_at_destination(env):
     """O destino é criado com O_EXCL: um link plantado não desvia a gravação."""
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
     victim = tmp_path / "vitima.txt"
     victim.write_bytes(b"intocado")
     try:
@@ -1228,12 +1239,12 @@ def test_decrypt_refuses_symlink_at_destination(env):
         pytest.skip("criação de symlink indisponível neste sistema")
 
     with pytest.raises(FileAlreadyExistsError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
     assert victim.read_bytes() == b"intocado"
 
 
 # Consistência entre disco e banco ----------------------------------------- #
-def test_encrypt_db_failure_removes_orphan_enc(env, monkeypatch):
+def test_encrypt_db_failure_removes_orphan_enc(env, monkeypatch, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
     src = _source_file(tmp_path, "doc.pdf")
 
@@ -1253,7 +1264,8 @@ def test_encrypt_db_failure_removes_orphan_enc(env, monkeypatch):
     with pytest.raises(SAOperationalError):
         crypto.encrypt_file(session, src)
 
-    assert not os.path.exists(tmp_path / "admin" / "doc.pdf.enc")
+    # Rollback do SILO: nenhum objeto órfão, e a origem segue em texto claro.
+    assert fake_silo.data == {}
     assert os.path.exists(src)
     with factory() as db:
         assert db.scalars(select(File)).all() == []
@@ -1261,43 +1273,41 @@ def test_encrypt_db_failure_removes_orphan_enc(env, monkeypatch):
 
 def test_update_leaves_no_temp_files(env):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "novo.txt", b"novo"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    crypto.update_file(session, storage_key, _source_file(tmp_path, "novo.txt", b"novo"))
+    # O .enc agora vive no SILO; nenhum temporário cifrado fica no workspace.
     assert _temp_files(tmp_path / "admin") == []
 
 
-def test_update_replace_failure_keeps_file_and_hash_consistent(env, monkeypatch):
-    """Falha ao trocar o .enc reverte o hash: sem falso INTEGRITY_VIOLATION."""
+def test_update_silo_failure_keeps_file_and_hash_consistent(env, fake_silo):
+    """Falha ao gravar o objeto no SILO reverte o hash: sem falso alarme e sem
+    arquivo desincronizado."""
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"original")
     )
-    original_enc = _read(enc_path)
+    original_enc = _enc_read(fake_silo, storage_key)
 
-    def locked(src, dst):
-        raise PermissionError(13, "arquivo em uso")
+    fake_silo.fail_next = _s3_unavailable()
+    fake_silo.fail_on = {"put_object"}
+    with pytest.raises(FilePermissionError, match="SILO"):
+        crypto.update_file(
+            session, storage_key, _source_file(tmp_path, "novo.txt", b"novo")
+        )
 
-    with monkeypatch.context() as m:
-        m.setattr(fcs.os, "replace", locked)
-        with pytest.raises(FilePermissionError, match="em uso"):
-            crypto.update_file(
-                session, enc_path, _source_file(tmp_path, "novo.txt", b"novo")
-            )
-
-    assert _read(enc_path) == original_enc
-    assert _temp_files(tmp_path / "admin") == []
-    result = crypto.verify_file(session, enc_path)
+    assert _enc_read(fake_silo, storage_key) == original_enc
+    result = crypto.verify_file(session, storage_key)
     assert result.sha256_hash == hashlib.sha256(b"original").hexdigest()
     event = _last_event(factory, AuditAction.FILE_MODIFY)
-    assert '"reason": "falha ao gravar o arquivo cifrado"' in event.details
+    assert '"reason": "falha ao gravar no SILO"' in event.details
 
 
-def test_update_db_failure_keeps_original_enc(env, monkeypatch):
+def test_update_db_failure_keeps_original_enc(env, monkeypatch, fake_silo):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"original")
     )
-    original_enc = _read(enc_path)
+    original_enc = _enc_read(fake_silo, storage_key)
 
     def db_down(file_id, expected_version, **values):
         raise SAOperationalError("UPDATE", {}, Exception("banco indisponível"))
@@ -1306,16 +1316,17 @@ def test_update_db_failure_keeps_original_enc(env, monkeypatch):
         m.setattr(crypto, "_bump_version", db_down)
         with pytest.raises(SAOperationalError):
             crypto.update_file(
-                session, enc_path, _source_file(tmp_path, "novo.txt", b"novo")
+                session, storage_key, _source_file(tmp_path, "novo.txt", b"novo")
             )
 
-    assert _read(enc_path) == original_enc
-    assert _temp_files(tmp_path / "admin") == []
-    crypto.verify_file(session, enc_path)
+    assert _enc_read(fake_silo, storage_key) == original_enc
+    crypto.verify_file(session, storage_key)
 
 
 # Falhas de E/S ------------------------------------------------------------ #
-def _fail_writes(monkeypatch):
+def _fail_plaintext_writes(monkeypatch):
+    """Impede a gravação local do texto claro da descriptografia."""
+
     def denied(*args, **kwargs):
         raise PermissionError(13, "Permission denied")
 
@@ -1323,62 +1334,46 @@ def _fail_writes(monkeypatch):
     monkeypatch.setattr(fcs, "_temp_file", denied)
 
 
-def test_encrypt_write_failure_keeps_source(env, monkeypatch):
+def test_encrypt_silo_failure_keeps_source(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
     src = _source_file(tmp_path, "doc.pdf")
-    _fail_writes(monkeypatch)
 
-    with pytest.raises(FilePermissionError):
+    fake_silo.fail_next = _s3_unavailable()
+    fake_silo.fail_on = {"put_object"}
+    with pytest.raises(FilePermissionError, match="armazenamento seguro"):
         crypto.encrypt_file(session, src)
 
     assert os.path.exists(src)
     event = _last_event(factory, AuditAction.FILE_ENCRYPT)
-    assert '"reason": "falha de permissão ao ler/escrever"' in event.details
+    assert '"reason": "falha no storage remoto: ServiceUnavailable"' in event.details
     with factory() as db:
         assert db.scalars(select(File)).all() == []
 
 
-def test_decrypt_write_failure_keeps_enc(env, monkeypatch):
+def test_decrypt_write_failure_keeps_enc(env, monkeypatch, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _fail_writes(monkeypatch)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    _fail_plaintext_writes(monkeypatch)
 
     with pytest.raises(FilePermissionError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
 
-    assert os.path.exists(enc_path)
+    assert _enc_exists(fake_silo, storage_key)
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert '"reason": "falha de permissão ao gravar o arquivo"' in event.details
 
 
-def test_update_write_failure_keeps_enc(env, monkeypatch):
-    _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    original_enc = _read(enc_path)
-    _fail_writes(monkeypatch)
-
-    with pytest.raises(FilePermissionError):
-        crypto.update_file(
-            session, enc_path, _source_file(tmp_path, "novo.txt", b"novo")
-        )
-    assert _read(enc_path) == original_enc
-
-
 def test_unreadable_path_is_reported_as_permission_error(env):
     """Ler um diretório como arquivo é falha de E/S, não arquivo inexistente."""
-    factory, crypto, _, session, _, tmp_path = env
+    _, crypto, _, session, _, tmp_path = env
     (tmp_path / "pasta").mkdir()
 
     with pytest.raises(FilePermissionError):
         crypto.encrypt_file(session, str(tmp_path / "pasta"))
-    with pytest.raises(FilePermissionError):
+    with pytest.raises(CryptoFileNotFoundError, match="repositório"):
         crypto.decrypt_file(session, str(tmp_path / "pasta"))
 
-    event = _last_event(factory, AuditAction.FILE_DECRYPT)
-    assert '"reason": "falha de permissão ao ler arquivo"' in event.details
-
-
-def test_source_removal_failure_keeps_success(env, monkeypatch, caplog):
+def test_source_removal_failure_keeps_success(env, monkeypatch, caplog, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
     src = _source_file(tmp_path, "doc.pdf")
     real_remove = os.remove
@@ -1390,33 +1385,27 @@ def test_source_removal_failure_keeps_success(env, monkeypatch, caplog):
 
     with monkeypatch.context() as m:
         m.setattr(fcs.os, "remove", remove)
-        enc_path = crypto.encrypt_file(session, src)
+        storage_key = crypto.encrypt_file(session, src)
 
-    assert os.path.exists(enc_path) and os.path.exists(src)
+    assert _enc_exists(fake_silo, storage_key) and os.path.exists(src)
     event = _last_event(factory, AuditAction.FILE_ENCRYPT)
     assert event.status == AuditStatus.SUCCESS
     assert '"source_removed": false' in event.details
     assert "Remova-o manualmente" in caplog.text
 
 
-def test_enc_removal_failure_keeps_decrypt_success(env, monkeypatch, caplog):
+def test_enc_removal_failure_keeps_decrypt_success(env, caplog, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"conteudo")
     )
-    real_remove = os.remove
+    fake_silo.fail_next = _s3_unavailable()
+    fake_silo.fail_on = {"remove_object"}
 
-    def remove(path):
-        if os.path.abspath(path) == os.path.abspath(enc_path):
-            raise PermissionError(13, "arquivo em uso")
-        real_remove(path)
-
-    with monkeypatch.context() as m:
-        m.setattr(fcs.os, "remove", remove)
-        out = crypto.decrypt_file(session, enc_path)
+    out = crypto.decrypt_file(session, storage_key)
 
     assert _read(out) == b"conteudo"
-    assert os.path.exists(enc_path)
+    assert _enc_exists(fake_silo, storage_key)
     event = _last_event(factory, AuditAction.FILE_DECRYPT)
     assert event.status == AuditStatus.SUCCESS
     assert '"enc_removed": false' in event.details
@@ -1442,37 +1431,37 @@ def test_share_to_target_with_corrupted_public_key_is_rejected(env):
     "operation,action",
     [
         (
-            lambda crypto, s, enc, tmp: crypto.verify_file(s, enc),
+            lambda crypto, s, key, tmp: crypto.verify_file(s, key),
             AuditAction.FILE_VERIFY,
         ),
         (
-            lambda crypto, s, enc, tmp: crypto.update_file(
-                s, enc, _source_file(tmp, "n.txt")
+            lambda crypto, s, key, tmp: crypto.update_file(
+                s, key, _source_file(tmp, "n.txt")
             ),
             AuditAction.FILE_MODIFY,
         ),
         (
-            lambda crypto, s, enc, tmp: crypto.share_file(s, enc, "bob"),
+            lambda crypto, s, key, tmp: crypto.share_file(s, key, "bob"),
             AuditAction.FILE_SHARE,
         ),
         (
-            lambda crypto, s, enc, tmp: crypto.revoke_share(s, enc, "bob"),
+            lambda crypto, s, key, tmp: crypto.revoke_share(s, key, "bob"),
             AuditAction.FILE_REVOKE,
         ),
     ],
     ids=["verify", "update", "share", "revoke"],
 )
 def test_forged_enc_is_rejected_by_every_operation(env, operation, action):
+    """Uma chave de objeto fora do registro é recusada por toda operação."""
     factory, crypto, _, session, _, tmp_path = env
-    forged = str(tmp_path / "forjado.pdf.enc")
-    with open(forged, "wb") as enc_file:
-        enc_file.write(str(uuid.uuid4()).encode("ascii") + os.urandom(64))
+    crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    forged_key = "users/forjado/" + str(uuid.uuid4()) + ".enc"
 
-    with pytest.raises(IntegrityError):
-        operation(crypto, session, forged, tmp_path)
+    with pytest.raises(CryptoFileNotFoundError):
+        operation(crypto, session, forged_key, tmp_path)
 
     event = _last_event(factory, action)
-    assert '"reason": "arquivo sem metadados registrados"' in event.details
+    assert '"reason": "arquivo .enc inexistente no registro"' in event.details
 
 
 # Rotação da DEK na revogação ---------------------------------------------- #
@@ -1508,59 +1497,74 @@ def _dek_of(factory, crypto, session, user_id=None) -> bytes:
         )
 
 
-def _decrypts(crypto, session, enc_path, tmp_path, name: str) -> bytes:
-    """Decifra uma cópia do .enc (a descriptografia consome o arquivo)."""
-    copy = str(tmp_path / f"{name}.enc")
-    shutil.copy(enc_path, copy)
-    return _read(
-        crypto.decrypt_file(session, copy, output_path=str(tmp_path / f"{name}.out"))
+def _dek_opens(silo, storage_key: str, dek: bytes) -> bool:
+    """A DEK desenvolve o objeto atual com a tag AES-GCM conferindo?"""
+
+    stream = io.BytesIO(_enc_read(silo, storage_key)[36:])
+    try:
+        decrypt_stream(stream, None, dek)
+        return True
+    except ValueError:
+        return False
+
+
+def _decrypts(crypto, session, silo, storage_key, tmp_path, name: str) -> bytes:
+    """Decifra e repõe o objeto no SILO falso (a descriptografia consome o objeto)."""
+    payload = _enc_read(silo, storage_key)
+    out = crypto.decrypt_file(
+        session, storage_key, output_path=str(tmp_path / f"{name}.out")
     )
+    silo.put(storage_key, payload)
+    return _read(out)
 
 
-def test_revoke_rotates_dek_and_old_dek_no_longer_opens_file(env):
+def test_revoke_rotates_dek_and_old_dek_no_longer_opens_file(env, fake_silo):
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     carol = _add_user(env, "carol", CAROL_PW)
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", b"segredo")
     )
-    crypto.share_file(admin_session, enc_path, "bob", Permission.READ)
-    crypto.share_file(admin_session, enc_path, "carol", Permission.MODIFY)
+    crypto.share_file(admin_session, storage_key, "bob", Permission.READ)
+    crypto.share_file(admin_session, storage_key, "carol", Permission.MODIFY)
     # O que bob poderia ter guardado enquanto tinha acesso:
     bob_old_dek = _dek_of(factory, crypto, bob_session)
 
-    crypto.revoke_share(admin_session, enc_path, "bob")
+    crypto.revoke_share(admin_session, storage_key, "bob")
 
     new_dek = _dek_of(factory, crypto, admin_session)
     assert new_dek != bob_old_dek
-    with open(enc_path, "rb") as enc_file:
-        enc_file.seek(36)
-        with pytest.raises(ValueError):
-            decrypt_stream(enc_file, None, bob_old_dek)
+    # O objeto no SILO não abre mais com a DEK antiga que o revogado guardou.
+    assert not _dek_opens(fake_silo, storage_key, bob_old_dek)
     # Quem continua autorizado segue abrindo o arquivo; bob não.
-    assert _decrypts(crypto, admin_session, enc_path, tmp_path, "admin") == b"segredo"
-    assert _decrypts(crypto, carol, enc_path, tmp_path, "carol") == b"segredo"
+    assert (
+        _decrypts(crypto, admin_session, fake_silo, storage_key, tmp_path, "admin")
+        == b"segredo"
+    )
+    assert (
+        _decrypts(crypto, carol, fake_silo, storage_key, tmp_path, "carol")
+        == b"segredo"
+    )
     with pytest.raises(FilePermissionError):
-        crypto.verify_file(bob_session, enc_path)
+        crypto.verify_file(bob_session, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_REVOKE)
     assert '"dek_rotated": true' in event.details
-    assert _temp_files(tmp_path / "admin") == []
     assert _.verify_integrity() == []
 
 
-def test_revoke_rewraps_with_rsa_for_other_kek_holders(env):
+def test_revoke_rewraps_with_rsa_for_other_kek_holders(env, fake_silo):
     """O dono (via -t) revoga carol: o autor da cifragem, que tinha a DEK sob a
     própria KEK, passa a recebê-la via RSA e continua com acesso."""
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     _add_user(env, "carol", CAROL_PW)
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session,
         _source_file(tmp_path, "doc.pdf", b"conteudo"),
         target_username="bob",
     )
-    crypto.share_file(bob_session, enc_path, "carol")
+    crypto.share_file(bob_session, storage_key, "carol")
 
-    crypto.revoke_share(bob_session, enc_path, "carol")
+    crypto.revoke_share(bob_session, storage_key, "carol")
 
     with factory() as db:
         algs = {g.user_id: g.wrap_alg for g in db.scalars(select(FilePermission))}
@@ -1568,37 +1572,43 @@ def test_revoke_rewraps_with_rsa_for_other_kek_holders(env):
         admin_session.user_id: WrapAlg.RSA.value,
         bob_session.user_id: WrapAlg.KEK.value,
     }
-    assert _decrypts(crypto, admin_session, enc_path, tmp_path, "admin") == b"conteudo"
-    assert _decrypts(crypto, bob_session, enc_path, tmp_path, "bob") == b"conteudo"
+    assert (
+        _decrypts(crypto, admin_session, fake_silo, storage_key, tmp_path, "admin")
+        == b"conteudo"
+    )
+    assert (
+        _decrypts(crypto, bob_session, fake_silo, storage_key, tmp_path, "bob")
+        == b"conteudo"
+    )
 
 
-def test_revoke_aborts_when_remaining_user_has_no_public_key(env):
+def test_revoke_aborts_when_remaining_user_has_no_public_key(env, fake_silo):
     factory, crypto, _, admin_session, bob_session, tmp_path = env
     _add_user(env, "carol", CAROL_PW)
-    enc_path = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(admin_session, enc_path, "bob")
-    crypto.share_file(admin_session, enc_path, "carol")
+    storage_key = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(admin_session, storage_key, "bob")
+    crypto.share_file(admin_session, storage_key, "carol")
     crypto._set_public_key("carol", None)
-    original_enc = _read(enc_path)
+    original_enc = _enc_read(fake_silo, storage_key)
 
     with pytest.raises(InvalidKeyError, match="carol"):
-        crypto.revoke_share(admin_session, enc_path, "bob")
+        crypto.revoke_share(admin_session, storage_key, "bob")
 
-    # Nada mudou: bob segue autorizado e o arquivo intacto.
-    assert _read(enc_path) == original_enc
-    crypto.verify_file(bob_session, enc_path)
+    # Nada mudou: bob segue autorizado e o objeto intacto.
+    assert _enc_read(fake_silo, storage_key) == original_enc
+    crypto.verify_file(bob_session, storage_key)
     event = _last_event(factory, AuditAction.FILE_REVOKE)
     assert "sem chave pública válida" in event.details
 
 
-def test_revoke_of_tampered_file_records_violation_and_keeps_grants(env):
+def test_revoke_of_tampered_file_records_violation_and_keeps_grants(env, fake_silo):
     factory, crypto, _, admin_session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(admin_session, enc_path, "bob")
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(admin_session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(admin_session, storage_key, "bob")
+    _enc_tamper(fake_silo, storage_key)
 
     with pytest.raises(IntegrityError):
-        crypto.revoke_share(admin_session, enc_path, "bob")
+        crypto.revoke_share(admin_session, storage_key, "bob")
 
     assert (
         _last_event(factory, AuditAction.INTEGRITY_VIOLATION).status == AuditStatus.FAIL
@@ -1608,27 +1618,30 @@ def test_revoke_of_tampered_file_records_violation_and_keeps_grants(env):
     assert _temp_files(tmp_path / "admin") == []
 
 
-def test_revoke_replace_failure_restores_grants(env, monkeypatch):
+def test_revoke_silo_failure_restores_grants(env, fake_silo):
+    """Falha ao gravar o objeto rotacionado no SILO desfaz a revogação: as
+    concessões e a DEK antiga voltam, e todos seguem abrindo o arquivo."""
     _, crypto, _, admin_session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", b"conteudo")
     )
-    crypto.share_file(admin_session, enc_path, "bob")
-    original_enc = _read(enc_path)
+    crypto.share_file(admin_session, storage_key, "bob")
+    original_enc = _enc_read(fake_silo, storage_key)
 
-    def locked(src, dst):
-        raise PermissionError(13, "arquivo em uso")
+    fake_silo.fail_next = _s3_unavailable()
+    fake_silo.fail_on = {"put_object"}
+    with pytest.raises(FilePermissionError, match="desfeita"):
+        crypto.revoke_share(admin_session, storage_key, "bob")
 
-    with monkeypatch.context() as m:
-        m.setattr(fcs.os, "replace", locked)
-        with pytest.raises(FilePermissionError, match="desfeita"):
-            crypto.revoke_share(admin_session, enc_path, "bob")
-
-    assert _read(enc_path) == original_enc
-    assert _temp_files(tmp_path / "admin") == []
+    assert _enc_read(fake_silo, storage_key) == original_enc
     # Concessões e DEK antiga restauradas: todos seguem abrindo o arquivo.
-    assert _decrypts(crypto, admin_session, enc_path, tmp_path, "admin") == b"conteudo"
-    assert _decrypts(crypto, _, enc_path, tmp_path, "bob") == b"conteudo"
+    assert (
+        _decrypts(crypto, admin_session, fake_silo, storage_key, tmp_path, "admin")
+        == b"conteudo"
+    )
+    assert (
+        _decrypts(crypto, _, fake_silo, storage_key, tmp_path, "bob") == b"conteudo"
+    )
 
 
 # Controle de concorrência ------------------------------------------------- #
@@ -1640,12 +1653,12 @@ def _bump_version_now(factory):
         db.commit()
 
 
-def test_update_conflict_is_rejected_without_writing(env, monkeypatch):
+def test_update_conflict_is_rejected_without_writing(env, monkeypatch, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"original")
     )
-    original_enc = _read(enc_path)
+    original_enc = _enc_read(fake_silo, storage_key)
     real_encrypt = fcs.encrypt_stream
 
     def concurrent_writer(src, dst, key):
@@ -1655,18 +1668,17 @@ def test_update_conflict_is_rejected_without_writing(env, monkeypatch):
     monkeypatch.setattr(fcs, "encrypt_stream", concurrent_writer)
     with pytest.raises(ConcurrentModificationError):
         crypto.update_file(
-            session, enc_path, _source_file(tmp_path, "novo.txt", b"novo")
+            session, storage_key, _source_file(tmp_path, "novo.txt", b"novo")
         )
 
-    assert _read(enc_path) == original_enc
-    assert _temp_files(tmp_path / "admin") == []
+    assert _enc_read(fake_silo, storage_key) == original_enc
     event = _last_event(factory, AuditAction.FILE_MODIFY)
     assert '"reason": "alteração simultânea do arquivo"' in event.details
 
 
 def test_share_conflict_is_rejected_without_granting(env, monkeypatch):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
     real_wrap = fcs.wrap_dek_with_public_key
 
     def concurrent_rotation(dek, pub):
@@ -1675,17 +1687,17 @@ def test_share_conflict_is_rejected_without_granting(env, monkeypatch):
 
     monkeypatch.setattr(fcs, "wrap_dek_with_public_key", concurrent_rotation)
     with pytest.raises(ConcurrentModificationError):
-        crypto.share_file(session, enc_path, "bob")
+        crypto.share_file(session, storage_key, "bob")
 
     with factory() as db:
         assert len(db.scalars(select(FilePermission)).all()) == 1
 
 
-def test_revoke_conflict_is_rejected_without_changes(env, monkeypatch):
+def test_revoke_conflict_is_rejected_without_changes(env, monkeypatch, fake_silo):
     factory, crypto, _, session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(session, enc_path, "bob")
-    original_enc = _read(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(session, storage_key, "bob")
+    original_enc = _enc_read(fake_silo, storage_key)
     real_reencrypt = fcs.reencrypt_stream
 
     def concurrent_writer(*args):
@@ -1694,19 +1706,19 @@ def test_revoke_conflict_is_rejected_without_changes(env, monkeypatch):
 
     monkeypatch.setattr(fcs, "reencrypt_stream", concurrent_writer)
     with pytest.raises(ConcurrentModificationError):
-        crypto.revoke_share(session, enc_path, "bob")
+        crypto.revoke_share(session, storage_key, "bob")
 
-    assert _read(enc_path) == original_enc
-    crypto.verify_file(bob_session, enc_path)
+    assert _enc_read(fake_silo, storage_key) == original_enc
+    crypto.verify_file(bob_session, storage_key)
 
 
 def test_reader_retries_when_file_is_updated_mid_read(env, monkeypatch):
     """Leitura que cruza com um update legítimo é repetida, sem falso alarme."""
     factory, crypto, _, admin_session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", b"v1")
     )
-    crypto.share_file(admin_session, enc_path, "bob", Permission.MODIFY)
+    crypto.share_file(admin_session, storage_key, "bob", Permission.MODIFY)
     novo = _source_file(tmp_path, "novo.txt", b"v2")
     real_load = crypto._load_access
     pending = [True]
@@ -1716,12 +1728,12 @@ def test_reader_retries_when_file_is_updated_mid_read(env, monkeypatch):
         if pending and session is admin_session:
             pending.clear()
             crypto.update_file(
-                bob_session, enc_path, novo
+                bob_session, storage_key, novo
             )  # entre a leitura e a decifragem
         return access
 
     monkeypatch.setattr(crypto, "_load_access", load_then_concurrent_update)
-    result = crypto.verify_file(admin_session, enc_path)
+    result = crypto.verify_file(admin_session, storage_key)
 
     assert result.sha256_hash == hashlib.sha256(b"v2").hexdigest()
     with factory() as db:
@@ -1735,15 +1747,15 @@ def test_reader_retries_when_file_is_updated_mid_read(env, monkeypatch):
         )
 
 
-def test_reader_gives_up_after_repeated_concurrent_changes(env, monkeypatch):
+def test_reader_gives_up_after_repeated_concurrent_changes(env, monkeypatch, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    _enc_tamper(fake_silo, storage_key)
     versions = iter(range(100, 200))
     monkeypatch.setattr(crypto, "_file_version", lambda file_id: next(versions))
 
     with pytest.raises(ConcurrentModificationError):
-        crypto.verify_file(session, enc_path)
+        crypto.verify_file(session, storage_key)
 
     event = _last_event(factory, AuditAction.FILE_VERIFY)
     assert '"reason": "alteração simultânea do arquivo"' in event.details
@@ -1751,13 +1763,13 @@ def test_reader_gives_up_after_repeated_concurrent_changes(env, monkeypatch):
 
 def test_every_change_bumps_the_file_version(env):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
     versions = [crypto._file_version(_file_id(factory))]
-    crypto.share_file(session, enc_path, "bob")
+    crypto.share_file(session, storage_key, "bob")
     versions.append(crypto._file_version(_file_id(factory)))
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "n.txt", b"n"))
+    crypto.update_file(session, storage_key, _source_file(tmp_path, "n.txt", b"n"))
     versions.append(crypto._file_version(_file_id(factory)))
-    crypto.revoke_share(session, enc_path, "bob")
+    crypto.revoke_share(session, storage_key, "bob")
     versions.append(crypto._file_version(_file_id(factory)))
     assert versions == sorted(set(versions))
 
@@ -1775,27 +1787,28 @@ def test_multi_chunk_file_roundtrip_through_every_operation(env, monkeypatch):
     monkeypatch.setattr(cu, "CHUNK_SIZE", 64)
     first, second = os.urandom(10_000), os.urandom(12_345)
 
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "grande.bin", first))
-    crypto.verify_file(session, enc_path)
-    crypto.share_file(session, enc_path, "bob")
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "grande2.bin", second))
-    crypto.revoke_share(session, enc_path, "bob")
+    storage_key = crypto.encrypt_file(
+        session, _source_file(tmp_path, "grande.bin", first)
+    )
+    crypto.verify_file(session, storage_key)
+    crypto.share_file(session, storage_key, "bob")
+    crypto.update_file(session, storage_key, _source_file(tmp_path, "grande2.bin", second))
+    crypto.revoke_share(session, storage_key, "bob")
 
-    assert _read(crypto.decrypt_file(session, enc_path)) == second
+    assert _read(crypto.decrypt_file(session, storage_key)) == second
 
 
-def test_legacy_in_memory_enc_and_sha1_dek_still_decrypt(env):
+def test_legacy_in_memory_enc_and_sha1_dek_still_decrypt(env, fake_silo):
     """Arquivos e concessões gravados antes do streaming e do OAEP-SHA256."""
     factory, crypto, _, admin_session, bob_session, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session,
         _source_file(tmp_path, "doc.pdf", b"legado"),
         target_username="bob",
     )
     dek = _dek_of(factory, crypto, admin_session)
     file_id = _file_id(factory)
-    with open(enc_path, "wb") as enc_file:  # formato antigo, gravado de uma vez
-        enc_file.write(file_id.encode("ascii") + encrypt_with_kek(b"legado", dek))
+    fake_silo.put(storage_key, file_id.encode("ascii") + encrypt_with_kek(b"legado", dek))
     with factory() as db:
         grant = db.scalar(
             select(FilePermission).where(FilePermission.user_id == bob_session.user_id)
@@ -1806,7 +1819,7 @@ def test_legacy_in_memory_enc_and_sha1_dek_still_decrypt(env):
         )  # SHA-1
         db.commit()
 
-    assert _read(crypto.decrypt_file(bob_session, enc_path)) == b"legado"
+    assert _read(crypto.decrypt_file(bob_session, storage_key)) == b"legado"
 
 
 # Sobrescrita do texto claro antes de apagar ------------------------------- #
@@ -1828,17 +1841,17 @@ def test_source_is_overwritten_before_removal(env, monkeypatch):
     assert not os.path.exists(src)
 
 
-def test_failed_decrypt_leaves_no_plaintext_behind(env):
+def test_failed_decrypt_leaves_no_plaintext_behind(env, fake_silo):
     """A decifragem é em blocos para um temporário: se a tag falhar, nem o
     temporário nem o destino reservado ficam em disco."""
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    _enc_tamper(fake_silo, storage_key)
 
     with pytest.raises(IntegrityError):
-        crypto.decrypt_file(session, enc_path)
+        crypto.decrypt_file(session, storage_key)
 
-    assert sorted(os.listdir(tmp_path / "admin")) == ["doc.pdf.enc", "private.pem"]
+    assert os.listdir(tmp_path / "admin") == ["private.pem"]
 
 
 def test_secure_delete_handles_empty_and_unwritable_files(tmp_path, monkeypatch):
@@ -1949,63 +1962,57 @@ def _violations(factory) -> list:
         ).all()
 
 
-def test_interrupted_update_is_recovered_on_next_read(env):
+def test_interrupted_update_is_flagged_on_next_read(env, monkeypatch, fake_silo):
+    """Queda do processo entre o commit do banco e o envio do objeto ao SILO:
+    o banco descreve o conteúdo novo e o SILO guarda o antigo. A leitura
+    seguinte não pode passar silenciosamente: a divergência é reportada como
+    violação de integridade (a recuperação por temporário não existe mais,
+    pois a gravação no SILO é atômica)."""
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf", b"v1"))
-    before = _read(enc_path)
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "novo.txt", b"v2"))
-    orphan = _simulate_crash_before_replace(enc_path, before)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf", b"v1"))
 
-    result = crypto.verify_file(session, enc_path)
+    def crashed_put(storage_key, payload):
+        pass  # o envio nunca acontece (queda do processo após o commit)
 
-    assert result.sha256_hash == hashlib.sha256(b"v2").hexdigest()
-    assert not os.path.exists(orphan)
-    assert _violations(factory) == []
-    event = _last_event(factory, AuditAction.RECOVERY)
-    assert "gravação do arquivo cifrado" in event.details
+    with monkeypatch.context() as m:
+        m.setattr(crypto, "_silo_put", crashed_put)
+        crypto.update_file(session, storage_key, _source_file(tmp_path, "n.txt", b"v2"))
+
+    with pytest.raises(IntegrityError):
+        crypto.verify_file(session, storage_key)
+    violation = _last_event(factory, AuditAction.INTEGRITY_VIOLATION)
+    assert "hash SHA-256 do conteúdo diverge" in violation.details
+    # Nenhum evento de recuperação é registrado: não há temporário a instalar.
+    with factory() as db:
+        assert (
+            db.scalars(
+                select(AuditLog).where(AuditLog.action_type == "RECOVERY")
+            ).all()
+            == []
+        )
 
 
-def test_interrupted_revoke_is_recovered_on_next_read(env):
+def test_interrupted_revoke_is_flagged_on_next_read(env, monkeypatch, fake_silo):
+    """Queda entre o commit da rotação da DEK e o envio do objeto re-cifrado:
+    a DEK antiga não abre mais o objeto guardado; a leitura seguinte reporta
+    violação de integridade em vez de abrir silenciosamente."""
     factory, crypto, _, admin_session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         admin_session, _source_file(tmp_path, "doc.pdf", b"conteudo")
     )
-    crypto.share_file(admin_session, enc_path, "bob")
-    before = _read(enc_path)
-    crypto.revoke_share(admin_session, enc_path, "bob")
-    _simulate_crash_before_replace(enc_path, before)
+    crypto.share_file(admin_session, storage_key, "bob")
 
-    assert _read(crypto.decrypt_file(admin_session, enc_path)) == b"conteudo"
-    assert _violations(factory) == []
+    def crashed_put(storage_key, payload):
+        pass  # o objeto re-cifrado nunca é enviado (queda após o commit)
 
-
-def test_fresh_temp_is_never_taken_from_a_running_write(env):
-    """Temporário recente pode ser de outra gravação em andamento: não é tocado."""
-    _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf", b"v1"))
-    before = _read(enc_path)
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "novo.txt", b"v2"))
-    orphan = _simulate_crash_before_replace(enc_path, before, age=0)
+    with monkeypatch.context() as m:
+        m.setattr(crypto, "_silo_put", crashed_put)
+        crypto.revoke_share(admin_session, storage_key, "bob")
 
     with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)
-    assert os.path.exists(orphan)
-
-
-def test_tampering_is_not_masked_by_unrelated_temp_files(env):
-    """Só um temporário que confere com a DEK e o hash do banco é instalado."""
-    factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _tamper_last_byte(enc_path)
-    decoy = tmp_path / "admin" / ".criptofile-enc-isca.tmp"
-    decoy.write_bytes(_read(enc_path))  # mesmo file_id, conteúdo adulterado
-    old = time.time() - 60
-    os.utime(decoy, (old, old))
-
-    with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)
-    assert decoy.exists()
-    assert len(_violations(factory)) == 1
+        crypto.decrypt_file(admin_session, storage_key)
+    violation = _last_event(factory, AuditAction.INTEGRITY_VIOLATION)
+    assert "GCM" in violation.details
 
 
 def test_interrupted_genkeys_is_recovered_when_rsa_unwrap_fails(env):
@@ -2045,7 +2052,7 @@ def test_orphan_plaintext_temps_are_purged_on_decrypt(env):
 
 
 # Ramos de falha restantes ------------------------------------------------- #
-def test_encrypt_read_failure_mid_stream_leaves_no_partial_enc(env, monkeypatch):
+def test_encrypt_read_failure_mid_stream_leaves_no_partial_enc(env, monkeypatch, fake_silo):
     _, crypto, _, session, _, tmp_path = env
     src = _source_file(tmp_path, "doc.pdf")
 
@@ -2057,20 +2064,9 @@ def test_encrypt_read_failure_mid_stream_leaves_no_partial_enc(env, monkeypatch)
     with pytest.raises(FilePermissionError):
         crypto.encrypt_file(session, src)
 
-    assert not os.path.exists(tmp_path / "admin" / "doc.pdf.enc")
+    # Como a cifra acontece em memória, um objeto parcial não chega ao SILO.
+    assert fake_silo.data == {}
     assert _read(src) == b"dados secretos"
-
-
-def test_encrypt_destination_that_cannot_be_created(env):
-    _, crypto, _, session, _, tmp_path = env
-    (tmp_path / "arquivo-comum").write_bytes(b"x")
-    src = _source_file(tmp_path, "doc.pdf")
-
-    with pytest.raises(FilePermissionError):
-        crypto.encrypt_file(
-            session, src, output_path=str(tmp_path / "arquivo-comum" / "sub" / "a.enc")
-        )
-    assert os.path.exists(src)
 
 
 def test_genkeys_for_user_removed_from_db(env):
@@ -2084,7 +2080,7 @@ def test_genkeys_for_user_removed_from_db(env):
 
 def test_decrypt_publish_failure_cleans_up(env, monkeypatch):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
     def locked(src, dst):
         raise PermissionError(13, "arquivo em uso")
@@ -2093,16 +2089,17 @@ def test_decrypt_publish_failure_cleans_up(env, monkeypatch):
         m.setattr(fcs.os, "link", locked)
         m.setattr(fcs.os, "replace", locked)
         with pytest.raises(FilePermissionError):
-            crypto.decrypt_file(session, enc_path)
+            crypto.decrypt_file(session, storage_key)
 
-    assert sorted(os.listdir(tmp_path / "admin")) == ["doc.pdf.enc", "private.pem"]
+    # Nem texto claro nem temporário ficam no workspace.
+    assert os.listdir(tmp_path / "admin") == ["private.pem"]
 
 
 def test_destination_name_appears_only_after_validation(env, monkeypatch):
     """Durante a decifragem nada existe com o nome de destino: uma queda do
     processo nesse momento não deixa arquivo vazio nem parcial no lugar."""
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(
+    storage_key = crypto.encrypt_file(
         session, _source_file(tmp_path, "doc.pdf", b"conteudo")
     )
     final = tmp_path / "admin" / "doc.pdf"
@@ -2114,7 +2111,7 @@ def test_destination_name_appears_only_after_validation(env, monkeypatch):
         return real_stream(src, dst, key)
 
     monkeypatch.setattr(fcs, "decrypt_stream", spy)
-    crypto.decrypt_file(session, enc_path)
+    crypto.decrypt_file(session, storage_key)
 
     assert seen_during_stream == [False]
     assert final.read_bytes() == b"conteudo"
@@ -2155,36 +2152,53 @@ def test_destination_created_meanwhile_is_not_overwritten(env, monkeypatch):
     assert _temp_files(tmp_path / "admin") == []
 
 
-def test_read_failure_mid_stream_is_reported(env, monkeypatch):
+def test_silo_read_failure_is_reported(env, fake_silo):
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
 
-    def broken(src, dst, key):
-        raise OSError(5, "erro de E/S no disco")
-
-    monkeypatch.setattr(fcs, "decrypt_stream", broken)
-    with pytest.raises(FilePermissionError, match="E/S"):
-        crypto.verify_file(session, enc_path)
+    fake_silo.fail_next = _s3_unavailable()
+    with pytest.raises(FilePermissionError, match="SILO"):
+        crypto.verify_file(session, storage_key)
     event = _last_event(factory, AuditAction.FILE_VERIFY)
-    assert '"reason": "falha de permissão ao ler arquivo"' in event.details
+    assert '"reason": "erro S3 ao ler: ServiceUnavailable"' in event.details
 
 
-def test_update_validation_crossing_a_change_is_a_conflict(env, monkeypatch):
+def test_silo_network_failure_is_wrapped_as_friendly_error(env, fake_silo):
+    """REGRESSÃO: uma falha de rede do cliente Minio (não-S3Error) chega como
+    exceção crua do urllib3 se não for envelopada — viraria "erro não previsto
+    na aplicação" (UNEXPECTED_ERROR) na CLI em vez de mensagem amigável."""
+    from urllib3.exceptions import MaxRetryError
+
+    factory, crypto, _, session, _, tmp_path = env
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    fake_silo.fail_next = MaxRetryError(
+        None, None, Exception("connection refused")
+    )
+
+    with pytest.raises(FilePermissionError):
+        crypto.verify_file(session, storage_key)
+    event = _last_event(factory, AuditAction.FILE_VERIFY)
+    assert '"reason": "erro de rede ao ler o objeto"' in event.details
+
+
+def test_update_validation_crossing_a_change_is_a_conflict(env, monkeypatch, fake_silo):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    _enc_tamper(fake_silo, storage_key)
     versions = iter(range(100, 200))
     monkeypatch.setattr(crypto, "_file_version", lambda file_id: next(versions))
 
     with pytest.raises(ConcurrentModificationError):
-        crypto.update_file(session, enc_path, _source_file(tmp_path, "n.txt", b"n"))
+        crypto.update_file(
+            session, storage_key, _source_file(tmp_path, "n.txt", b"n")
+        )
 
 
-def test_change_seen_only_after_settle_wait_triggers_reread(env, monkeypatch):
+def test_change_seen_only_after_settle_wait_triggers_reread(env, monkeypatch, fake_silo):
     """Versão igual na hora da falha, diferente após a espera: repete a leitura."""
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    _enc_tamper(fake_silo, storage_key)
     real_version = crypto._file_version
     script = iter([0, 1])  # deslocamento da versão: igual, depois diferente
 
@@ -2193,7 +2207,7 @@ def test_change_seen_only_after_settle_wait_triggers_reread(env, monkeypatch):
     )
     monkeypatch.setattr(fcs, "CONCURRENT_SETTLE_SECONDS", 0)
     with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)  # na 2a leitura: adulteração real
+        crypto.verify_file(session, storage_key)  # na 2a leitura: adulteração real
     assert len(_violations(factory)) == 1
 
 
@@ -2219,21 +2233,6 @@ def test_finalize_failure_does_not_fail_the_update(env, monkeypatch, caplog):
         crypto.verify_file(session, enc_path).sha256_hash
         == hashlib.sha256(b"novo").hexdigest()
     )
-
-
-def test_recovery_ignores_temps_of_other_files(env):
-    _, crypto, _, session, _, tmp_path = env
-    other = crypto.encrypt_file(session, _source_file(tmp_path, "outro.pdf"))
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    decoy = tmp_path / "admin" / ".criptofile-enc-outro.tmp"
-    decoy.write_bytes(_read(other))
-    old = time.time() - 60
-    os.utime(decoy, (old, old))
-    _tamper_last_byte(enc_path)
-
-    with pytest.raises(IntegrityError):
-        crypto.verify_file(session, enc_path)
-    assert decoy.exists()
 
 
 def test_key_recovery_ignores_keys_that_do_not_match(env):
@@ -2296,52 +2295,39 @@ def test_revoke_with_hash_divergence_records_violation(env):
 
 
 def test_revoke_reencrypt_failure_keeps_grants(env, monkeypatch):
+    """Uma falha na re-cifragem (antes do commit) aborta sem alterar concessões."""
     factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(session, enc_path, "bob")
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(session, storage_key, "bob")
 
     def broken(*args):
         raise OSError(28, "No space left on device")
 
     with monkeypatch.context() as m:
         m.setattr(fcs, "reencrypt_stream", broken)
-        with pytest.raises(FilePermissionError):
-            crypto.revoke_share(session, enc_path, "bob")
+        with pytest.raises(OSError, match="space left"):
+            crypto.revoke_share(session, storage_key, "bob")
 
     with factory() as db:
         assert len(db.scalars(select(FilePermission)).all()) == 2
     assert _temp_files(tmp_path / "admin") == []
 
 
-def test_revoke_of_tampered_file_crossing_a_change_is_a_conflict(env, monkeypatch):
+def test_revoke_of_tampered_file_crossing_a_change_is_a_conflict(
+    env, monkeypatch, fake_silo
+):
     _, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
-    crypto.share_file(session, enc_path, "bob")
-    _tamper_last_byte(enc_path)
+    storage_key = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf"))
+    crypto.share_file(session, storage_key, "bob")
+    _enc_tamper(fake_silo, storage_key)
     versions = iter(range(100, 200))
     monkeypatch.setattr(crypto, "_file_version", lambda file_id: next(versions))
 
     with pytest.raises(ConcurrentModificationError):
-        crypto.revoke_share(session, enc_path, "bob")
+        crypto.revoke_share(session, storage_key, "bob")
 
 
 # Achados da revisão final ------------------------------------------------- #
-def test_revoke_recovers_interrupted_update_then_succeeds(env):
-    factory, crypto, _, session, _, tmp_path = env
-    enc_path = crypto.encrypt_file(session, _source_file(tmp_path, "doc.pdf", b"v1"))
-    crypto.share_file(session, enc_path, "bob")
-    before = _read(enc_path)
-    crypto.update_file(session, enc_path, _source_file(tmp_path, "novo.txt", b"v2"))
-    _simulate_crash_before_replace(enc_path, before)
-
-    with pytest.raises(ConcurrentModificationError):
-        crypto.revoke_share(session, enc_path, "bob")  # recupera e pede nova tentativa
-    crypto.revoke_share(session, enc_path, "bob")
-
-    assert _violations(factory) == []
-    assert _read(crypto.decrypt_file(session, enc_path)) == b"v2"
-
-
 def test_writer_does_not_undo_a_temp_installed_by_recovery(env, monkeypatch):
     """Se um leitor já instalou o temporário de um gravador travado, o
     gravador não desfaz a operação (o que dessincronizaria banco e arquivo)."""

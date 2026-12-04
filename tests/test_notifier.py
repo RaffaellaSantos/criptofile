@@ -218,6 +218,68 @@ def test_send_test_email_requires_configuration(monkeypatch):
         notifier.send_test_email()
 
 
+# TLS direto (SMTP_SSL, porta 465) e credenciais opcionais ----------------- #
+@pytest.fixture
+def smtp_ssl(monkeypatch, smtp):
+    sent_fake = smtp
+
+    class FakeSMTPSSL:
+        def __init__(self, host, port, timeout=None, context=None):
+            sent_fake.instances.append(self)
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def send_message(self, message):
+            sent_fake.sent.append(message)
+
+    monkeypatch.setattr(settings, "SMTP_SSL", True)
+    monkeypatch.setattr(settings, "SMTP_USER", None)
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", None)
+    monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", FakeSMTPSSL)
+    return sent_fake
+
+
+def test_ssl_mode_skips_starttls_and_login(smtp_ssl):
+    notifier.send_test_email(requested_by="admin")
+
+    conn = smtp_ssl.instances[0]
+    assert conn.host == "smtp.exemplo.test"
+    assert len(smtp_ssl.sent) == 1
+
+
+def test_sender_falls_back_to_hostname(smtp, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", None)
+    monkeypatch.setattr(settings, "SMTP_USER", None)
+    monkeypatch.setattr(notifier.socket, "gethostname", lambda: "host.test")
+    assert notifier._sender() == "criptofile@host.test"
+
+
+def test_sender_prefers_alert_email_from(smtp, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", "cripto@org.test")
+    assert notifier._sender() == "cripto@org.test"
+
+
+def test_recipients_ignore_empty_entries(smtp, monkeypatch):
+    monkeypatch.setattr(
+        settings, "ALERT_EMAIL_TO", " a@x.test , , b@x.test,  "
+    )
+    assert notifier._recipients() == ["a@x.test", "b@x.test"]
+
+
+def test_is_configured_requires_host_and_recipients(smtp, monkeypatch):
+    assert notifier.is_configured()
+    monkeypatch.setattr(settings, "ALERT_EMAIL_TO", None)
+    assert not notifier.is_configured()
+    monkeypatch.setattr(settings, "ALERT_EMAIL_TO", "a@x.test")
+    monkeypatch.setattr(settings, "SMTP_HOST", None)
+    assert not notifier.is_configured()
+
+
 @pytest.fixture
 def restore_root_logging(monkeypatch, tmp_path):
     """setup_logging() reconfigura o logger raiz: restaura-o após o teste."""

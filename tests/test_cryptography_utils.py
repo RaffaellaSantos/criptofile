@@ -261,3 +261,16 @@ def test_reencrypt_stream_detects_tampered_source(kek):
     blob[-1] ^= 0xFF
     with pytest.raises(ValueError):
         reencrypt_stream(io.BytesIO(bytes(blob)), io.BytesIO(), kek, generate_dek())
+
+
+def test_reencrypt_stream_truncated_header_raises_value_error():
+    """Stream sem o cabeçalho completo (nonce+tag do AES-GCM) levanta
+    ValueError com o erro claramente identificado, sem tocar na saída."""
+    import io
+
+    import pytest
+
+    from app.utils.cryptography_utils import reencrypt_stream
+
+    with pytest.raises(ValueError, match="Cabeçalho AES-GCM truncado"):
+        reencrypt_stream(io.BytesIO(b"curto"), io.BytesIO(), b"k" * 32, b"m" * 32)

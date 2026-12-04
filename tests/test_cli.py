@@ -27,6 +27,7 @@ from app.exceptions.file_cryptography_exceptions import (
     PermissionError as FilePermissionError,
 )
 from app.model.audit_log_model import AuditAction, AuditLog, AuditStatus
+from app.model.file_model import File
 from app.model.user_model import Role, User
 from app.service import AuditService, IAMService
 from app.service.file_cryptography_service import FileCryptoService
@@ -127,6 +128,14 @@ def _source_file(tmp_path, name: str, content: bytes = b"dados secretos") -> str
     return str(path)
 
 
+def _enc_key(factory) -> str:
+    """Chave do objeto .enc no SILO do arquivo cifrado mais recente."""
+    with factory() as db:
+        rows = db.scalars(select(File)).all()
+    assert rows, "nenhum arquivo cifrado"
+    return rows[-1].encrypted_path
+
+
 def _last_event(factory, action: str) -> AuditLog:
     with factory() as db:
         events = db.scalars(
@@ -137,10 +146,20 @@ def _last_event(factory, action: str) -> AuditLog:
 
 
 # Ajuda e validação de argumentos (entrada inválida) ----------------------- #
-def test_without_arguments_prints_help(cli, capsys):
+def test_without_arguments_prints_help(cli, capsys, monkeypatch):
+    """Sem argumentos entra no modo interativo; fechar o menu sai com código 0."""
+    import questionary
+
     run, _, _ = cli
+
+    class AskNone:
+        def ask(self):
+            return None
+
+    monkeypatch.setattr(questionary, "select", lambda *a, **k: AskNone())
     assert run() == 0
-    assert "criptofile" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "CriptoFile CLI" in out
 
 
 @pytest.mark.parametrize(
@@ -294,31 +313,31 @@ def test_admin_changes_role_and_lists_users(ready, capsys):
 
 # Arquivos pela CLI (03.1, 03.2, 04.1, 04.2, 04.3) ------------------------- #
 def test_encrypt_and_decrypt_roundtrip(ready, capsys):
-    run, _, tmp_path = ready
+    run, factory, tmp_path = ready
     src = _source_file(tmp_path, "doc.pdf", b"conteudo original")
-    enc_path = str(tmp_path / "admin" / "doc.pdf.enc")
 
     assert run("encrypt", "-p", src, "-u", "admin", passwords=[ADMIN_PW]) == 0
     assert "Sucesso" in capsys.readouterr().out
-    assert os.path.exists(enc_path) and not os.path.exists(src)
+    enc_key = _enc_key(factory)
+    assert not os.path.exists(src)  # o original é apagado com segurança
 
-    assert run("decrypt", "-p", enc_path, "-u", "admin", passwords=[ADMIN_PW]) == 0
+    assert run("decrypt", "-p", enc_key, "-u", "admin", passwords=[ADMIN_PW]) == 0
     assert "Desencriptação Concluída" in capsys.readouterr().out
     assert (tmp_path / "admin" / "doc.pdf").read_bytes() == b"conteudo original"
 
 
 def test_share_verify_update_and_revoke(ready, capsys):
-    run, _, tmp_path = ready
+    run, factory, tmp_path = ready
     src = _source_file(tmp_path, "doc.pdf")
-    enc_path = str(tmp_path / "admin" / "doc.pdf.enc")
     novo = _source_file(tmp_path, "novo.txt", b"versao do bob")
     assert run("encrypt", "-p", src, "-u", "admin", passwords=[ADMIN_PW]) == 0
+    enc = _enc_key(factory)
 
     assert (
         run(
             "share",
             "-p",
-            enc_path,
+            enc,
             "-u",
             "admin",
             "-t",
@@ -329,16 +348,16 @@ def test_share_verify_update_and_revoke(ready, capsys):
         )
         == 0
     )
-    assert run("verify", "-p", enc_path, "-u", "bob", passwords=[BOB_PW]) == 0
+    assert run("verify", "-p", enc, "-u", "bob", passwords=[BOB_PW]) == 0
     assert (
-        run("update", "-p", enc_path, "-c", novo, "-u", "bob", passwords=[BOB_PW]) == 0
+        run("update", "-p", enc, "-c", novo, "-u", "bob", passwords=[BOB_PW]) == 0
     )
     assert run("file-list", "-u", "bob", passwords=[BOB_PW]) == 0
     assert (
-        run("revoke", "-p", enc_path, "-u", "admin", "-t", "bob", passwords=[ADMIN_PW])
+        run("revoke", "-p", enc, "-u", "admin", "-t", "bob", passwords=[ADMIN_PW])
         == 0
     )
-    assert run("verify", "-p", enc_path, "-u", "bob", passwords=[BOB_PW]) == 1
+    assert run("verify", "-p", enc, "-u", "bob", passwords=[BOB_PW]) == 1
 
     out = capsys.readouterr().out
     assert "Acesso concedido" in out
@@ -349,16 +368,15 @@ def test_share_verify_update_and_revoke(ready, capsys):
     assert "não tem permissão" in out  # verify do bob após o revoke
 
 
-def test_tampered_file_shows_error_and_records_violation(ready, capsys):
+def test_tampered_file_shows_error_and_records_violation(ready, capsys, fake_silo):
     run, factory, tmp_path = ready
     src = _source_file(tmp_path, "doc.pdf")
-    enc_path = tmp_path / "admin" / "doc.pdf.enc"
     assert run("encrypt", "-p", src, "-u", "admin", passwords=[ADMIN_PW]) == 0
-    data = enc_path.read_bytes()
-    enc_path.write_bytes(data[:-1] + bytes([data[-1] ^ 0xFF]))
+    enc_key = _enc_key(factory)
+    fake_silo.tamper_last_byte(enc_key)
 
-    assert run("verify", "-p", str(enc_path), "-u", "admin", passwords=[ADMIN_PW]) == 1
-    assert run("decrypt", "-p", str(enc_path), "-u", "admin", passwords=[ADMIN_PW]) == 1
+    assert run("verify", "-p", enc_key, "-u", "admin", passwords=[ADMIN_PW]) == 1
+    assert run("decrypt", "-p", enc_key, "-u", "admin", passwords=[ADMIN_PW]) == 1
 
     out = capsys.readouterr().out
     assert "integridade do arquivo foi violada" in out
@@ -368,32 +386,38 @@ def test_tampered_file_shows_error_and_records_violation(ready, capsys):
     )
 
 
-def test_encrypt_of_duplicate_name_is_refused(ready, capsys):
-    run, _, tmp_path = ready
-    enc_path = tmp_path / "admin" / "doc.pdf.enc"
-    assert (
-        run(
-            "encrypt",
-            "-p",
-            _source_file(tmp_path, "doc.pdf", b"primeiro"),
-            "-u",
-            "admin",
-            passwords=[ADMIN_PW],
-        )
-        == 0
-    )
-    original_enc = enc_path.read_bytes()
-    second = _source_file(tmp_path, "doc.pdf", b"segundo")
+def test_duplicate_name_is_not_colliding(ready, capsys, fake_silo):
+    """Chaves de objeto são UUIDs: cifrar o mesmo nome duas vezes não colide."""
+    run, factory, tmp_path = ready
+    (tmp_path / "outra").mkdir()
+    first_src = _source_file(tmp_path, "doc.pdf", b"primeiro")
+    second_src = _source_file(tmp_path / "outra", "doc.pdf", b"segundo")
 
-    assert run("encrypt", "-p", second, "-u", "admin", passwords=[ADMIN_PW]) == 1
-    assert "Já existe um arquivo cifrado" in capsys.readouterr().out
-    assert enc_path.read_bytes() == original_enc
-    assert os.path.exists(second)
+    assert run("encrypt", "-p", first_src, "-u", "admin", passwords=[ADMIN_PW]) == 0
+    first_key = _enc_key(factory)
+    assert run("encrypt", "-p", second_src, "-u", "admin", passwords=[ADMIN_PW]) == 0
+    second_key = _enc_key(factory)
+
+    assert first_key != second_key
+    out = capsys.readouterr().out
+    assert out.count("Sucesso") == 2
+    assert run("decrypt", "-p", first_key, "-u", "admin", passwords=[ADMIN_PW]) == 0
+    assert run(
+        "decrypt",
+        "-p",
+        second_key,
+        "-u",
+        "admin",
+        "-o",
+        str(tmp_path / "restaurado.pdf"),
+        passwords=[ADMIN_PW],
+    ) == 0
+    assert (tmp_path / "admin" / "doc.pdf").read_bytes() == b"primeiro"
+    assert (tmp_path / "restaurado.pdf").read_bytes() == b"segundo"
 
 
 def test_decrypt_does_not_overwrite_local_file(ready, capsys):
-    run, _, tmp_path = ready
-    enc_path = tmp_path / "admin" / "doc.pdf.enc"
+    run, factory, tmp_path = ready
     assert (
         run(
             "encrypt",
@@ -407,10 +431,9 @@ def test_decrypt_does_not_overwrite_local_file(ready, capsys):
     )
     (tmp_path / "admin" / "doc.pdf").write_bytes(b"versao local")
 
-    assert run("decrypt", "-p", str(enc_path), "-u", "admin", passwords=[ADMIN_PW]) == 1
+    assert run("decrypt", "-p", _enc_key(factory), "-u", "admin", passwords=[ADMIN_PW]) == 1
     assert "Já existe um arquivo" in capsys.readouterr().out
     assert (tmp_path / "admin" / "doc.pdf").read_bytes() == b"versao local"
-    assert enc_path.exists()
 
 
 def test_encrypt_for_unknown_target_exits_with_code_1(ready, caplog):
@@ -442,18 +465,19 @@ def test_missing_enc_shows_error_without_traceback(ready, capsys, command):
 
 
 def test_decrypt_without_private_key_shows_error(ready, capsys):
-    run, _, tmp_path = ready
+    run, factory, tmp_path = ready
     src = _source_file(tmp_path, "doc.pdf")
     assert (
         run("encrypt", "-p", src, "-u", "admin", "-t", "bob", passwords=[ADMIN_PW]) == 0
     )
     os.remove(tmp_path / "bob" / "private.pem")
+    enc_key = _enc_key(factory)
 
     assert (
         run(
             "decrypt",
             "-p",
-            str(tmp_path / "bob" / "doc.pdf.enc"),
+            enc_key,
             "-u",
             "bob",
             passwords=[BOB_PW],
@@ -461,7 +485,6 @@ def test_decrypt_without_private_key_shows_error(ready, capsys):
         == 1
     )
     assert "genkeys" in capsys.readouterr().out
-    assert (tmp_path / "bob" / "doc.pdf.enc").exists()
 
 
 def test_unhandled_file_error_exits_with_code_1(ready, caplog, monkeypatch):
@@ -533,7 +556,7 @@ def test_admin_exports_report_as_cef(ready, capsys):
 
 def test_json_export_to_stdout_is_valid_json(ready, capsys):
     """Saída crua: linhas longas e colchetes não podem corromper o JSON."""
-    run, _, tmp_path = ready
+    run, factory, tmp_path = ready
     src = _source_file(tmp_path, "[confidencial] relatorio com nome bem longo.pdf")
     assert run("encrypt", "-p", src, "-u", "admin", passwords=[ADMIN_PW]) == 0
     capsys.readouterr()
@@ -553,7 +576,7 @@ def test_json_export_to_stdout_is_valid_json(ready, capsys):
     )
 
     events = json.loads(capsys.readouterr().out)
-    assert events[0]["resource_id"] == src
+    assert events[0]["resource_id"] == _enc_key(factory)
 
 
 def test_admin_report_flags_tampered_log(ready, capsys):
@@ -672,7 +695,8 @@ def test_bracketed_file_name_is_shown_literally(ready, capsys):
     run, _, tmp_path = ready
     src = _source_file(tmp_path, "[final] relatorio.pdf")
     assert run("encrypt", "-p", src, "-u", "admin", passwords=[ADMIN_PW]) == 0
-    assert "[final] relatorio.pdf.enc" in capsys.readouterr().out.replace("\n", "")
+    out = capsys.readouterr().out.replace("\n", "")
+    assert "Sucesso" in out
 
     assert run("file-list", "-u", "admin", passwords=[ADMIN_PW]) == 0
     assert "[final]" in capsys.readouterr().out
@@ -739,8 +763,7 @@ def test_missing_option_value_is_translated(cli, capsys):
     ids=["update-sem-permissao", "share-alvo-inexistente", "revoke-nao-dono"],
 )
 def test_file_command_errors_exit_with_code_1(ready, capsys, argv, password):
-    run, _, tmp_path = ready
-    enc = str(tmp_path / "admin" / "doc.pdf.enc")
+    run, factory, tmp_path = ready
     novo = _source_file(tmp_path, "novo.txt", b"novo")
     assert (
         run(
@@ -753,6 +776,7 @@ def test_file_command_errors_exit_with_code_1(ready, capsys, argv, password):
         )
         == 0
     )
+    enc = _enc_key(factory)
     assert (
         run("share", "-p", enc, "-u", "admin", "-t", "bob", passwords=[ADMIN_PW]) == 0
     )

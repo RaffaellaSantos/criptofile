@@ -218,6 +218,68 @@ def test_send_test_email_requires_configuration(monkeypatch):
         notifier.send_test_email()
 
 
+# TLS direto (SMTP_SSL, porta 465) e credenciais opcionais ----------------- #
+@pytest.fixture
+def smtp_ssl(monkeypatch, smtp):
+    sent_fake = smtp
+
+    class FakeSMTPSSL:
+        def __init__(self, host, port, timeout=None, context=None):
+            sent_fake.instances.append(self)
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def send_message(self, message):
+            sent_fake.sent.append(message)
+
+    monkeypatch.setattr(settings, "SMTP_SSL", True)
+    monkeypatch.setattr(settings, "SMTP_USER", None)
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", None)
+    monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", FakeSMTPSSL)
+    return sent_fake
+
+
+def test_ssl_mode_skips_starttls_and_login(smtp_ssl):
+    notifier.send_test_email(requested_by="admin")
+
+    conn = smtp_ssl.instances[0]
+    assert conn.host == "smtp.exemplo.test"
+    assert len(smtp_ssl.sent) == 1
+
+
+def test_sender_falls_back_to_hostname(smtp, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", None)
+    monkeypatch.setattr(settings, "SMTP_USER", None)
+    monkeypatch.setattr(notifier.socket, "gethostname", lambda: "host.test")
+    assert notifier._sender() == "criptofile@host.test"
+
+
+def test_sender_prefers_alert_email_from(smtp, monkeypatch):
+    monkeypatch.setattr(settings, "ALERT_EMAIL_FROM", "cripto@org.test")
+    assert notifier._sender() == "cripto@org.test"
+
+
+def test_recipients_ignore_empty_entries(smtp, monkeypatch):
+    monkeypatch.setattr(
+        settings, "ALERT_EMAIL_TO", " a@x.test , , b@x.test,  "
+    )
+    assert notifier._recipients() == ["a@x.test", "b@x.test"]
+
+
+def test_is_configured_requires_host_and_recipients(smtp, monkeypatch):
+    assert notifier.is_configured()
+    monkeypatch.setattr(settings, "ALERT_EMAIL_TO", None)
+    assert not notifier.is_configured()
+    monkeypatch.setattr(settings, "ALERT_EMAIL_TO", "a@x.test")
+    monkeypatch.setattr(settings, "SMTP_HOST", None)
+    assert not notifier.is_configured()
+
+
 @pytest.fixture
 def restore_root_logging(monkeypatch, tmp_path):
     """setup_logging() reconfigura o logger raiz: restaura-o após o teste."""
@@ -257,3 +319,90 @@ def test_console_does_not_show_traceback():
     out = logging_config.ColorFormatter().format(record)
     assert "detalhe interno" not in out
     assert "app.log" in out
+
+
+# Estado do cooldown persiste até quando não dá para ler/gravar -------------- #
+
+@pytest.mark.parametrize(
+    ("conteudo",),
+    [
+        pytest.param("não é json", id="json-corrompido"),
+        pytest.param('["1", "2"]', id="json-nao-dicionario"),
+    ],
+)
+def test_corrupt_cooldown_state_starts_fresh(smtp, make_logger, tmp_path, conteudo):
+    """O state do cooldown ilegível (JSON corrompido ou non-dict) é ignorado e
+    o alerta sai normalmente."""
+    tmp_path.joinpath("alert_state.json").write_text(conteudo, encoding="utf-8")
+    log, handler = make_logger()
+
+    log.error("SECURITY ALERT: x", extra=alert("SECURITY_ALERT"))
+    handler.flush()
+
+    assert len(smtp.sent) == 1
+    assert "SECURITY_ALERT" in smtp.sent[0]["Subject"]
+
+
+def test_cooldown_suppressing_everything_sends_nothing(smtp, make_logger, tmp_path):
+    """Todos os alertas dentro da janela do cooldown: nenhum e-mail sai."""
+    state = tmp_path / "alert_state.json"
+    log, handler = make_logger(cooldown=600)
+    log.error("SECURITY ALERT 1", extra=alert("SECURITY_ALERT"))
+    handler.flush()
+    assert len(smtp.sent) == 1
+
+    log2, handler2 = make_logger(cooldown=600)  # novo "processo", mesmo state
+    log2.error("SECURITY ALERT 2", extra=alert("SECURITY_ALERT"))
+    handler2.flush()
+    assert len(smtp.sent) == 1  # nada de novo foi enviado
+
+    # A partir de agora a janela passou... simulada por state sem cooldown:
+    state.unlink(missing_ok=True)
+    log3, handler3 = make_logger(cooldown=600)
+    log3.error("SECURITY ALERT 3", extra=alert("SECURITY_ALERT"))
+    handler3.flush()
+    assert len(smtp.sent) == 2
+
+
+def test_unwritable_cooldown_state_logs_warning_and_sends(smtp, make_logger, tmp_path, caplog):
+    """Não conseguir gravar o state (diretório sem permissão) não impede o
+    envio do alerta; o problema vira aviso `ALERT_STATE`."""
+    import os
+
+    log, handler = make_logger(cooldown=60)
+
+    try:
+        os.chmod(tmp_path, 0o500)
+        log.error("SECURITY ALERT: invasão", extra=alert("SECURITY_ALERT"))
+        handler.flush()
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+    assert len(smtp.sent) == 1
+    assert any(
+        getattr(r, "alert", None) is None and "ALERT_STATE" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_flush_alerts_from_root_logger(smtp, tmp_path):
+    """`flush_alerts()` varre os handlers do logger raiz installed pelo
+    setup_logging e envia o que estiver bufferizado."""
+
+    handler = EmailAlertHandler(state_file=tmp_path / "state.json", cooldown=0)
+    raiz = logging.getLogger()
+    raiz.addHandler(handler)
+    raiz.setLevel(logging.DEBUG)
+    try:
+        logging.getLogger("teste.raiz").error(
+            "SECURITY ALERT: bufferizado", extra=alert("SECURITY_ALERT")
+        )
+        assert smtp.sent == []
+
+        notifier.flush_alerts()
+    finally:
+        raiz.removeHandler(handler)
+        handler.buffer = []
+        handler.close()
+
+    assert len(smtp.sent) == 1

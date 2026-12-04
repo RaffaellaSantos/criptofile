@@ -511,10 +511,11 @@ class IAMService:
             workspace = data_dir() / "workspace" / user.username
             priv_path = workspace / PRIVATE_KEY_NAME
             tmp_key_path = None
+            priv_original: bytes | None = None
             if priv_path.exists():
                 try:
-                    encrypted_priv = priv_path.read_bytes()
-                    raw_priv = decrypt_with_kek(encrypted_priv, old_kek)
+                    priv_original = priv_path.read_bytes()
+                    raw_priv = decrypt_with_kek(priv_original, old_kek)
                     tmp_key_path = _write_temp_file(
                         str(workspace),
                         encrypt_with_kek(raw_priv, new_kek),
@@ -532,6 +533,7 @@ class IAMService:
                         "Não foi possível re-encriptar a chave privada local."
                     ) from e
 
+            chave_substituida = False
             try:
                 # 2. Re-encripta todas as DEKs envolvidas com KEK no banco
                 kek_grants = db.scalars(
@@ -548,15 +550,37 @@ class IAMService:
                 # 3. Atualiza salt e hash da senha no banco
                 user.salt = new_salt.hex()
                 user.password_hash = new_hash.hex()
-                db.commit()
 
-                # 4. Substitui atomicamente o private.pem no disco após o commit
+                # 4. Substitui atomicamente o private.pem ANTES do commit: se a
+                # troca falhar, o rollback mantém o banco com a senha antiga,
+                # coerente com a chave que permanece no disco. Se o commit
+                # falhar depois da troca, a chave original é restaurada.
                 if tmp_key_path is not None:
                     os.replace(tmp_key_path, str(priv_path))
+                    chave_substituida = True
                     tmp_key_path = None
 
-            except Exception:
+                db.commit()
+
+            except Exception as e:
                 db.rollback()
+                if chave_substituida and priv_original is not None:
+                    try:
+                        tmp_rest = _write_temp_file(
+                            str(workspace), priv_original, kind="key"
+                        )
+                        os.replace(tmp_rest, str(priv_path))
+                    except OSError as restore_err:
+                        logger.error(
+                            "PASSWORD_CHANGE: não foi possível restaurar o "
+                            "private.pem original após falha do commit: %s",
+                            restore_err,
+                        )
+                        raise RuntimeError(
+                            "A troca de senha foi abortada, mas o private.pem "
+                            "não pôde ser restaurado; a chave local pode estar "
+                            "dessincronizada para este usuário."
+                        ) from e
                 raise
             finally:
                 if tmp_key_path is not None and os.path.exists(tmp_key_path):

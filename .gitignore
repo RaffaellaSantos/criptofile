@@ -34,3 +34,6 @@ htmlcov/
 
 # Ferramentas de lint
 .ruff_cache/
+
+# Storage
+silo-storage/data
